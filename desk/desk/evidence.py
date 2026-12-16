@@ -11,7 +11,7 @@ from desk.db import DB
 
 
 def _root() -> Path:
-    root = Path(os.environ["DESK_EVIDENCE_ROOT"])
+    root = Path(os.environ.get("DESK_EVIDENCE_ROOT", ""))
     if not root.is_absolute() or root.resolve().is_relative_to(
         Path(__file__).resolve().parents[2]
     ):

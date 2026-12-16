@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from psycopg.errors import CheckViolation
 from pydantic import ValidationError
 
 from desk import evidence
@@ -250,6 +251,104 @@ def test_multiset_and_components(db, tmp_path, scope):
     assert split.corroborations[0].match_id == split.groups[1].rows[0].id
 
 
+def test_no_id_controls_match_by_basis_and_tranche(db, tmp_path, scope):
+    control = {"kind": "control", "effective_date": "2024-01-31"}
+    cash = [
+        control
+        | {
+            "currency": "AUD",
+            "gross": "1000",
+            "details_json": json.dumps(
+                {"dimension": "cash", "basis": basis, "precision": 2}
+            ),
+        }
+        for basis in ("settled", "trade_date", "available", "pending")
+    ]
+    awards = [
+        control
+        | {
+            "instrument_ref": "XNYS:SYN",
+            "quantity": "2",
+            "details_json": json.dumps(
+                {
+                    "dimension": "award",
+                    "basis": "settled",
+                    "precision": 0,
+                    "tranche": tranche,
+                }
+            ),
+        }
+        for tranche in ("T1", "T2")
+    ]
+    first = admit(db, export(tmp_path, scope, cash[0], awards[0]), scope)
+    second = admit(db, export(tmp_path, scope, *cash[1:], awards[1]), scope)
+    assert len(first.controls) == 2 and len(second.controls) == 4
+    overlap = admit(
+        db, export(tmp_path, scope, *cash[1:], awards[1], cash[0], awards[0]), scope
+    )
+    assert not overlap.controls and not overlap.quarantines
+    assert [row.match_id for row in overlap.corroborations] == [
+        row.id for row in second.controls + first.controls
+    ]
+
+
+def test_no_id_award_events_are_independent(db, tmp_path):
+    scope = setup(db, "EquatePlus / Computershare")
+    vest = {"plan": "P", "grant": "G", "tranche": "T", "action": "vest"}
+    items = [
+        {
+            "kind": "award",
+            "instrument_ref": "XNYS:SYN",
+            "quantity": "2",
+            "effective_date": "2024-01-10",
+            "details_json": json.dumps(vest | change),
+        }
+        for change in (
+            {},
+            {"action": "delivery"},
+            {"action": "release"},
+            {"plan": "P2"},
+            {"grant": "G2"},
+            {"tranche": "T2"},
+        )
+    ]
+    origins = []
+    for item in items:
+        batch = admit(db, export(tmp_path, scope, item), scope)
+        assert len(batch.groups) == 1 and not batch.quarantines
+        origins.append(batch.groups[0].rows[0].id)
+    overlap = admit(db, export(tmp_path, scope, *items), scope)
+    assert [row.match_id for row in overlap.corroborations] == origins
+
+
+@pytest.mark.parametrize(
+    "kind,details,change",
+    [
+        ("settlement", {"execution_ref": "F1"}, {"execution_ref": "F2"}),
+        ("drp", {"distribution_ref": "D1"}, {"distribution_ref": "D2"}),
+        (
+            "fx",
+            {
+                "received_currency": "AUD",
+                "received": "120",
+                "rate": "1.5",
+                "fee_included": False,
+            },
+            {"received": "124", "rate": "1.55"},
+        ),
+    ],
+)
+def test_no_id_linked_movements(db, tmp_path, scope, kind, details, change):
+    item = fill("", kind=kind, settlement_date="", details_json=json.dumps(details))
+    if kind != "drp":
+        item.update(quantity="", instrument_ref="")
+    other = item | {"details_json": json.dumps(details | change)}
+    first = admit(db, export(tmp_path, scope, item), scope)
+    overlap = admit(db, export(tmp_path, scope, other, item), scope)
+    assert len(overlap.groups) == 1 and not overlap.quarantines
+    assert overlap.corroborations[0].match_id == first.groups[0].rows[0].id
+
+
 def test_conflicting_group_and_unresolved_alias(db, tmp_path, scope):
     path = export(
         tmp_path,
@@ -405,6 +504,22 @@ def test_changed_transcription_of_same_item_requires_review(db, tmp_path, scope)
     assert not changed.groups and changed.quarantines[0].reason == "conflict"
 
 
+def test_corroborating_citation_retains_origin_and_rejects_changes(db, tmp_path, scope):
+    source = admit(db, export(tmp_path, scope, fill()), scope)
+    origin = source.groups[0].rows[0].id
+    original = tmp_path / "original"
+    original.write_bytes(b"synthetic confirmation")
+    scope = scope.model_copy(update={"original": original})
+    item = fill(locator="page:1/item:1")
+    cited = admit(db, export(tmp_path, scope, item), scope)
+    assert cited.corroborations[0].match_id == origin
+    repeat = admit(db, export(tmp_path, scope, item | {"group_ref": "again"}), scope)
+    assert repeat.corroborations[0].match_id == origin
+    changed = item | {"external_id": "", "fee": "9"}
+    conflict = admit(db, export(tmp_path, scope, changed), scope)
+    assert not conflict.groups and conflict.quarantines[0].reason == "conflict"
+
+
 def test_quarantine_blocks_dependent_groups(db, tmp_path, scope):
     batch = admit(
         db,
@@ -515,6 +630,25 @@ def test_version_comparison_never_rebooks(db, tmp_path, scope):
     assert compared.quarantines[0].reason == "version_comparison"
     assert db.execute("SELECT count(*) FROM blob").fetchone() == (1,)
     assert db.execute("SELECT count(*) FROM capture").fetchone() == (2,)
+
+
+def test_missing_evidence_root_is_rejected(db, tmp_path, scope, monkeypatch):
+    monkeypatch.delenv("DESK_EVIDENCE_ROOT")
+    with pytest.raises(ValueError, match="private evidence directory required"):
+        preview(db, export(tmp_path, scope, fill()), scope)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE document SET basis='invalid'",
+        "UPDATE document SET original_digest=digest",
+    ],
+)
+def test_document_constraints(db, tmp_path, scope, statement):
+    preview(db, export(tmp_path, scope, fill()), scope)
+    with pytest.raises(CheckViolation):
+        db.execute(statement)
 
 
 def test_original_must_contain_evidence(db, tmp_path, scope):

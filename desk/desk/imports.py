@@ -465,6 +465,21 @@ def _native(row: Row) -> tuple | None:
 
 def _economics(row: Row) -> tuple:
     data = row.data
+    details = data.details
+    # Only identity fields split a bucket; other payload changes still need review.
+    match details:
+        case Control():
+            identity = (details.dimension, details.basis, details.tranche)
+        case Award():
+            identity = (details.plan, details.grant, details.tranche, details.action)
+        case Settlement():
+            identity = (details.execution_ref,)
+        case Reinvestment():
+            identity = (details.distribution_ref,)
+        case Exchange():
+            identity = (details.received_currency, details.received)
+        case _:
+            identity = ()
     return (
         data.kind,
         data.effective_date,
@@ -474,7 +489,8 @@ def _economics(row: Row) -> tuple:
         data.currency,
         data.gross,
         data.fee,
-        data.details.reference,
+        details.reference,
+        identity,
     )
 
 
@@ -532,7 +548,9 @@ def _match(
             return row.quarantine("ambiguous")
         else:
             return row
-        return row.model_copy(update={"status": "corroboration", "match_id": match.id})
+        return row.model_copy(
+            update={"status": "corroboration", "match_id": match.match_id or match.id}
+        )
 
     decisions = [decide(row) for row in rows]
     blocked = {r.group_ref for r in decisions if r.status == "quarantine"}
@@ -663,10 +681,12 @@ def preview(db: DB, file: Path, scope: ImportScope) -> Preview:
             rows[i] = row.model_copy(update={"id": stored})
         accepted = """ JOIN import_approval a ON a.preview_id=d.preview_id
             JOIN capture c ON c.id=r.capture_id JOIN document b ON b.id=c.document_id
-            WHERE b.owner_id=%s AND b.account_id=%s AND d.status IN ('candidate','control')"""
+            WHERE b.owner_id=%s AND b.account_id=%s"""
         origins = _rows(
             db,
-            accepted + " AND (b.period && %s OR d.data->>'external_id' IS NOT NULL)",
+            accepted
+            + """ AND d.status IN ('candidate','control')
+                AND (b.period && %s OR d.data->>'external_id' IS NOT NULL)""",
             (scope.owner_id, scope.account_id, scope.period.dates()),
         )
         cited = {}
@@ -675,7 +695,9 @@ def preview(db: DB, file: Path, scope: ImportScope) -> Preview:
                 row.locator: row
                 for row in _rows(
                     db,
-                    accepted + " AND b.original_digest=%s",
+                    accepted
+                    + """ AND d.status IN ('candidate','control','corroboration')
+                        AND b.original_digest=%s""",
                     (scope.owner_id, scope.account_id, original),
                 )
             }
