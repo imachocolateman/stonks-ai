@@ -1,0 +1,45 @@
+# Reviewed imports • canonical/1, reviewed/1
+
+Only the owner-reviewed UTF-8 CSV below is admitted. **No provider format, connection or OCR is enabled.** A candidate is not a holding, a closing control is not a transaction and an approval is not a posting.
+
+## Evidence and workflow
+
+- Use private files outside Git on encrypted storage. Set `DESK_EVIDENCE_ROOT` to a dedicated absolute directory **outside the checkout**, owner-only (0700), on the same protected storage. Use independent encrypted backups. Paths are local trusted inputs, not API parameters. No credentials, account numbers, employer material or private examples in source, logs or test artifacts.
+- Supply `ImportScope` with T2 `owner_id`, `account_id`, opaque `source_ref`, finite `period` `[start,end)`, `basis` (`settled`, `trade_date`, `pending` or `available`), IANA `zone`, `issued` date or null, offset-aware `observed`, `rights` confirming permitted retention, and `retain_until` (inclusive database date; null only if no expiry). Set `parser_version="canonical/1"`, `mapping_version="reviewed/1"`. Unknown versions are rejected. Scope is one account/document per capture. The same original can support multiple accounts.
+- For transcriptions supply `original=Path(...)` to the distinct, nonempty original; cite each page/item or original line/item. A standalone canonical file cites its own physical lines. Never treat it as proof of an independent statement. Verify every transcription and control against the original before approval; the software cannot certify the contents of a cited page.
+- `preview(db, file, scope)` stores SHA-256-addressed originals and canonical bytes, verifies temporary bytes before atomic rename, then records metadata, capture, row locators, raw fingerprints and decisions. Existing objects must verify. Repeated observation preserves the first observation time and returns the same preview at the same revision. A new parser or mapping over historical bytes requires comparison, not rebooking. `evidence.verify(db, digest)` rejects unavailable or damaged evidence. Run `evidence.expire(db)` as a standalone maintenance transaction to tombstone and remove expired bytes; shared blobs take the earliest expiry. Keep only permitted audit metadata. Interrupted publication can leave an orphan: never remove a referenced digest; only collect unreferenced files after a grace period with writers quiesced.
+- Review `Preview.rows` including `header`, `candidate`, `control`, `corroboration`, `quarantine` and `error`. Invalid UTF-8, header or broken record structure reject the document; a non-decodable source or unparseable remainder is fingerprinted as a single error. Header alone means no rows, **not** verified zero activity. Unknown kinds, invalid fields, excluded accounts, out-of-period rows and unresolved identities stay visible. A quarantine blocks its group and dependent groups. Correct the source with a new evidenced capture; do not edit history.
+- `approve(db, preview_id, revision)` requires the displayed revision. First approval verifies bytes and advances the locked owner clock **once**. The persisted `Batch.id` identifies the approval; `Batch.groups` contains new candidates only. `controls`, `corroborations` (with origin `match_id`) and `quarantines` are separate. Every row ID points to `source_row`, then `capture` → `document`. No ledger or balances are written. A stale unapproved preview needs a fresh preview. Exact retries, including after later revisions, return the original approval. Use `Batch.revision` as the initial T4 posting fence: if the owner clock has moved, revalidate before posting under a current fence; never mint a duplicate batch or blindly advance the expected revision.
+
+## Canonical CSV
+
+Exact header, no BOM, comma separator, double quotes with doubled embedded quotes:
+
+```csv
+account_ref,source_ref,locator,kind,external_id,effective_date,settlement_date,instrument_ref,quantity,currency,gross,fee,group_ref,details_json
+```
+
+- `account_ref` = canonical T2 account UUID; `source_ref` must match scope. `locator` = `line:N` (1-based physical start line, header is 1), or `page:N/item:M` or `line:N/item:M` for a cited original, positive integers. One locator per item. `group_ref` is a nonempty local link for an indivisible set of rows.
+- `external_id` is the native execution or movement ID **not an order ID**, blank if absent. Native keys use account (bound to provider/entity), kind namespace (`buy`/`sell` share `fill`), ID and component. Same key and payload corroborate; changed payload conflicts. Different fills with identical economics survive. Without an ID, compare multiplicity within overlapping periods by kind, dates, resolved instrument, units, currency, gross, fee and reference. A unique equal match corroborates, ambiguous overlap is quarantined. Distinct first-seen occurrences are retained. Changing an already cited original item requires review.
+- Dates `YYYY-MM-DD`; `effective_date` required, `settlement_date` separate when known. Instants use ISO 8601 with offset. Do not invent times. `instrument_ref` = `MIC:TICKER` resolved at effective date. Amounts are finite decimal strings (≤20 integer, ≤18 fractional digits), no separators or exponent. Signed `quantity` and `gross` from the owner's perspective; `currency` AUD or USD iff gross present. `fee` is a separate nonnegative charge, explicit even when zero for fills, DRP and FX. Empty optional fields mean unknown/not applicable, not zero.
+- `details_json` = strict JSON object, `{}` if no extras. No duplicate keys, unknown fields or numeric JSON money. Optional common extras: `component`, `reference` (stable economic reference, not locator), `sequence` (nonnegative integer). Below `?` denotes optional. Dates, decimals and references are strings, flags are booleans.
+
+| `kind` | Movement and extras |
+|---|---|
+| `buy`, `sell` | Buy +units/−gross, sell −units/+gross; positive `price`, `executed_at?`, `parcel_ref?` |
+| `deposit`, `withdrawal`, `fee`, `opening_cash`, `opening_units` | +deposit, −withdrawal or standalone −charge, signed opening cash or positive opening units; `acquired?`, `basis_aud?` for opening evidence |
+| `settlement` | Signed cash with `execution_ref`; link rather than repeat the purchase |
+| `fx` | Negative source gross; `received_currency`, positive `received` and `rate`, `fee_included`, `spread?` |
+| `dividend`, `distribution`, `interest` | Gross before nonnegative `withheld`; `franking?`, `entitlement?`, `payment?` |
+| `drp` | +units/−gross; `distribution_ref`, `direct?` |
+| `split` | Instrument, no cash; positive `numerator`, `denominator` |
+| `basis_adjustment`, `classification` | Non-cash signed amount, `authority`, `period` (`start`, `end`), `allocation_ref`, `supersedes?` |
+| `transfer` | Signed units or cash; `reference`, `counterparty_ref`, `parcel_ref?` |
+| `award` | Positive units; `plan`, `grant`, `tranche`, `action` (allocation/vest/release/delivery/lapse/withholding/clearance), `restriction?` (restricted/cleared/unknown), `expiry?`, `ess_ref?`. Never infer delivery or tax status. |
+| `control` | Independent observed cash or units, no fee; `dimension` (cash/units/award), `basis`, integer `precision` 0–18, `cut?`, `rounding?` (half_even/half_up), `exhaustive?`, `tranche` required for award |
+
+## Provider admission gate
+
+Apply the [acquisition checklist](../../docs/superpowers/plans/2026-12-16-r1-sources.md) privately for **each** provider/product/market/version. Pearler: separate native products and mirrors, compare partial executions, brokerage and registry DRP. Moomoo Australia: separate currency pockets, fills, cash, fees and unsettled items. EquatePlus / Computershare: compare adjacent award/tranche windows, restrictions and delivery independently. All three use reviewed transcription until representative private schema and rights are confirmed.
+
+Before approving, compare counts and totals by type/currency, opening and independent closing controls, adjacent periods, overlap and a zero-activity period. Explain differences, record earliest coverage, gaps, manual/missing/not-applicable status, discrepancies and review minutes. Before adding any native mapping, document identifiers, signs, dates, precision, cancellation/correction semantics and missing fields, and require a synthetic parity fixture for that exact format. Synthetic tests alone never establish provider support or completeness.
