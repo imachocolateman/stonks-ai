@@ -1,0 +1,12 @@
+[project]
+name = "desk"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = ["fastapi==0.168.1", "psycopg[binary]==3.3.10", "pydantic==2.14.4"]
+
+[dependency-groups]
+dev = ["httpx==0.29.0", "pytest==9.2.0", "ruff==0.17.7"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
