@@ -401,6 +401,40 @@ def test_mark_boundaries_revision_and_evidence_loss(db, ledger):
     assert expose(nav, nav.sets, ShockSet()).stressed_nav_aud is None
 
 
+def test_historical_flow_uses_latest_fx_published_by_cut_and_known_revision(db, ledger):
+    x = ledger
+    x.admit(x.a, row("deposit", gross="10", currency="USD"))
+    x.admit(x.a, control("10", currency="USD"))
+    boundary = value(db, x.result()).flows[0].visible_at
+    window = {"effective_at": boundary, "valid_until": boundary}
+    first = x.marks(x.fx("1", available_at=boundary, **window), x.fx("3"))
+    corrected = x.fx("2", available_at=boundary + 5 * DAY, **window)
+    x.marks(corrected)
+    x.marks(x.fx("4", available_at=T + DAY, **window))
+
+    nav = value(db, x.result())
+    assert nav.flows[0].aud == 20 and nav.flows[0].reason is None
+    assert nav.nav_aud == 30
+    assert corrected in [o.mark for o in nav.observations]
+    assert value(db, x.result(revision=first)).flows[0].aud == 10
+
+
+def test_failed_quote_does_not_cite_unused_price(db, ledger):
+    x = ledger
+    x.admit(x.a, row("opening_units", "US", "1"))
+    x.admit(x.a, control("1", "US"))
+    price = x.price("US", "5")
+    x.marks(price)
+    nav = value(db, x.result())
+    assert nav.exclusions[0].reason == nav.benchmarks[0].reason == "fx_missing"
+    assert not nav.observations
+
+    fx = x.fx()
+    x.marks(fx)
+    nav = value(db, x.result())
+    assert {o.mark.id for o in nav.observations} == {price.id, fx.id}
+
+
 def test_mandate_age_cap_and_explicit_zero(db, ledger):
     x = ledger
     x.admit(x.a, row("opening_units", "AU", "1"))
@@ -644,12 +678,21 @@ def test_unknown_sale_selection_preserves_proven_employee_origin(db, ledger):
         control("7", "AU"),
         control("0", "AU", tranche="t", component="outstanding_undelivered"),
     )
-    x.marks(x.price("AU", "10"))
+    price = x.price("AU", "10")
+    x.marks(
+        price,
+        Sleeve(
+            **x.citation(
+                account_id=x.a, instrument_id=price.instrument_id, sleeve="active"
+            )
+        ),
+    )
     nav = value(db, x.result())
     assert nav.nav_aud == 150
     (position,) = nav.positions
     assert position.sleeve == "employee" and position.restriction == "restricted"
     assert position.lot_id is None and position.units == 7
+    assert [o.mark for o in nav.observations] == [price]
 
 
 def test_age_caps_apply_to_fx_and_weights_at_exact_boundary(db, ledger):
@@ -695,10 +738,10 @@ def set_policy(db, x, day, days, restrictions=()):
                 Restriction(
                     instrument_id=x.securities[symbol].id,
                     effective=effective,
-                    status="restricted",
+                    status=status,
                     evidence_id=uuid4(),
                 )
-                for symbol in restrictions
+                for symbol, status in restrictions
             ),
             mandate=scope.mandate.model_copy(
                 update={
@@ -736,7 +779,7 @@ def test_utc_benchmark_and_stricter_local_holding_policy(
             control("2", "AU", cut=at, day=day),
             zone=location,
         )
-    set_policy(db, x, T.date().replace(day=local_day), 1, ("ONE",))
+    set_policy(db, x, T.date().replace(day=local_day), 1, (("ONE", "restricted"),))
     fresh = {"effective_at": at, "available_at": at}
     aged = {"effective_at": at - 2 * DAY, "available_at": at - 2 * DAY}
     x.marks(
@@ -754,6 +797,31 @@ def test_utc_benchmark_and_stricter_local_holding_policy(
     assert amount(stress.by_restriction, "restricted") == 100
     assert amount(stress.by_issuer, "unknown") == 100
     assert stress.stressed_nav_aud == 208
+
+
+@pytest.mark.parametrize(
+    ("utc_status", "local_status", "expected"),
+    [
+        (None, "cleared", "unknown"),
+        ("cleared", None, "unknown"),
+        ("cleared", "cleared", "cleared"),
+        ("cleared", "restricted", "restricted"),
+    ],
+)
+def test_clearance_requires_every_coverage_day(
+    db, ledger, utc_status, local_status, expected
+):
+    x = ledger
+    at = T.replace(hour=20)
+    zone = "Australia/Sydney"
+    x.admit(x.a, row("opening_units", "AU", "1"), zone=zone)
+    x.admit(x.a, control("1", "AU", cut=at, day=21), zone=zone)
+    for day, status in ((T.date(), utc_status), (T.date() + DAY, local_status)):
+        if status:
+            set_policy(db, x, day, 3, (("AU", status),))
+    x.marks(x.price("AU", "10"))
+    nav = value(db, x.result(at=at))
+    assert nav.positions[0].restriction == expected
 
 
 def test_missing_utc_policy_does_not_use_local_election(db, ledger):
@@ -860,7 +928,7 @@ def test_transferred_award_keeps_lineage_and_boundary_mark(db, ledger):
             "AU",
             "8",
             effective_at=boundary,
-            available_at=boundary,
+            available_at=boundary + DAY,
             valid_until=boundary,
         )
     )

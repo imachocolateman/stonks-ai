@@ -286,14 +286,15 @@ def _policies(
             continue
         limits = [s.mandate.source_validity_days for s in scopes]
         caps[account] = min((v for v in limits if v is not None), default=None)
-        for scope in scopes:
-            for rule in scope.restrictions:
-                key = (account, rule.instrument_id)
-                restrictions[key] = max(
-                    restrictions.get(key, "cleared"),
-                    rule.status,
-                    key=("cleared", "unknown", "restricted").index,
-                )
+        by_scope = [
+            {rule.instrument_id: rule.status for rule in scope.restrictions}
+            for scope in scopes
+        ]
+        for instrument_id in {i for rules in by_scope for i in rules}:
+            restrictions[account, instrument_id] = max(
+                (rules.get(instrument_id, "unknown") for rules in by_scope),
+                key=("cleared", "unknown", "restricted").index,
+            )
     return report.mandate, caps, restrictions
 
 
@@ -323,13 +324,13 @@ class _Observations:
                 Observation(revision=revision, mark=mark)
             )
 
-    def select(
+    def _find(
         self,
         kind: str,
         commodity: Commodity,
-        account: ID | None = None,
-        at: datetime | None = None,
-    ):
+        account: ID | None,
+        at: datetime | None,
+    ) -> tuple[Observation | None, str | None]:
         at = at or self.cut.as_of
         reason = f"{kind}_missing"
         previous = None
@@ -343,7 +344,8 @@ class _Observations:
         for observation in self.history.get(key, ()):
             m = observation.mark
             instant = m.effective_at.astimezone(UTC)
-            if instant > at or m.available_at > at or instant == previous:
+            # A statement may publish a flow-date mark after the flow but by the cut.
+            if instant > at or m.available_at > self.cut.as_of or instant == previous:
                 continue
             previous = instant
             if m.valid_until < at or at - instant > max_age:
@@ -357,9 +359,22 @@ class _Observations:
                     self.verified[m.digest] = False
             if not self.verified[m.digest]:
                 return None, f"{kind}_evidence_unavailable"
-            self.used[m.id] = observation
-            return m, None
+            return observation, None
         return None, reason
+
+    def _use(self, observation: Observation) -> Mark:
+        self.used[observation.mark.id] = observation
+        return observation.mark
+
+    def select(
+        self,
+        kind: str,
+        commodity: Commodity,
+        account: ID | None = None,
+        at: datetime | None = None,
+    ) -> tuple[Mark | None, str | None]:
+        observation, reason = self._find(kind, commodity, account, at)
+        return self._use(observation) if observation else None, reason
 
     def fx(
         self, currency: Currency, account: ID | None, at: datetime | None = None
@@ -374,11 +389,13 @@ class _Observations:
         account: ID | None = None,
         at: datetime | None = None,
     ) -> tuple[Price | None, FX | None, str | None]:
-        price, reason = self.select("price", instrument.id, account, at)
-        if reason:
+        price, reason = self._find("price", instrument.id, account, at)
+        if price is None:
             return None, None, reason
         fx, reason = self.fx(instrument.quote_currency, account, at)
-        return price, fx, reason
+        if reason:
+            return None, None, reason
+        return self._use(price), fx, None
 
 
 def _rate(fx: FX | None) -> Decimal:
@@ -605,8 +622,6 @@ def _value(db: DB, result: Reconciliation) -> Valuation:
             )
             if weights:
                 sets[security.id] = weights
-        assignment, _ = marks.select("sleeve", security.id, lot.account_id)
-        sleeve = assignment.sleeve if assignment else "unknown"
         restriction = restrictions.get((lot.account_id, security.id), "unknown")
         if isinstance(lot, Lot):
             lot_id = lot.id
@@ -627,6 +642,9 @@ def _value(db: DB, result: Reconciliation) -> Valuation:
             clearances = {p.clearance for p in members}
             if len(clearances) == 1:
                 clearance = clearances.pop()
+        else:
+            assignment, _ = marks.select("sleeve", security.id, lot.account_id)
+            sleeve = assignment.sleeve if assignment else "unknown"
         positions.append(
             Position(
                 account_id=lot.account_id,
