@@ -1,0 +1,694 @@
+import csv
+import json
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from types import SimpleNamespace
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from desk.db import Cut
+from desk.imports import HEADER, ImportScope, approve, preview
+from desk.journal import post, replace_opening, replay
+from desk.reconcile import Resolution, reconcile, resolve_gap
+from desk.scope import (
+    Account,
+    AliasAssignment,
+    Instrument,
+    Interval,
+    Mandate,
+    MandateDraft,
+    Ownership,
+    onboard,
+)
+
+T = "2024-07-01T04:00:00Z"
+EARLY = "2024-06-28T04:00:00Z"
+DEPOSIT = {"kind": "deposit", "gross": "100", "external_id": "funds"}
+OPEN = {
+    "kind": "opening_units",
+    "quantity": "2",
+    "instrument_ref": "XNYS:SYN",
+    "currency": "",
+}
+BUY = {
+    "kind": "buy",
+    "external_id": "F1",
+    "effective_date": "2024-06-30",
+    "settlement_date": "2024-07-02",
+    "instrument_ref": "XNYS:SYN",
+    "quantity": "2",
+    "gross": "-80",
+    "fee": "1",
+    "details_json": '{"price":"40","executed_at":"2024-06-30T15:30:00-04:00"}',
+}
+SETTLE = {
+    "kind": "settlement",
+    "effective_date": "2024-07-02",
+    "gross": "-81",
+    "details_json": '{"execution_ref":"F1"}',
+}
+
+
+def control(amount, dimension="cash", basis="trade_date", cut=T, **extra):
+    details = {
+        "dimension": dimension,
+        "basis": basis,
+        "precision": 2,
+        "cut": cut,
+    } | extra
+    fields = (
+        {"gross": amount}
+        if dimension == "cash"
+        else {"quantity": amount, "instrument_ref": "XNYS:SYN", "currency": ""}
+    )
+    return fields | {
+        "kind": "control",
+        "external_id": str(uuid4()),
+        "effective_date": "2024-06-27" if cut == EARLY else "2024-06-30",
+        "details_json": json.dumps(details),
+    }
+
+
+@pytest.fixture
+def ledger(db, tmp_path, monkeypatch):
+    monkeypatch.setenv("DESK_EVIDENCE_ROOT", str(tmp_path / "blobs"))
+    period = Interval(start=date(2024, 6, 1), end=date(2024, 8, 1))
+    ids = {name: uuid4() for name in "ABC"}
+    accounts = tuple(
+        Account(
+            id=key,
+            provider="synthetic",
+            entity="fixture",
+            product="fixture",
+            private_key=uuid4(),
+            masked_label=name,
+            mode="real",
+            kind="native",
+            coverage=period,
+            exclusion_reason=None,
+            ownership=Ownership(
+                status="verified_sole", effective=period, evidence_id=uuid4(), share="1"
+            ),
+        )
+        for name, key in ids.items()
+    )
+    security = Instrument(
+        id=uuid4(),
+        issuer_id=uuid4(),
+        security_class="ordinary",
+        kind="equity",
+        quote_currency="USD",
+        quote_unit="share",
+        multiplier="1",
+    )
+    owner = uuid4()
+    onboard(
+        db,
+        MandateDraft(
+            owner_id=owner,
+            expected_revision=0,
+            effective=period,
+            accounts=accounts,
+            restrictions=(),
+            instruments=(security,),
+            mandate=Mandate(
+                residency="unknown",
+                income_definition="unknown",
+                source_validity_days=None,
+                review_minutes=None,
+                monthly_target_aud=None,
+                monthly_ceiling_aud=None,
+            ),
+            aliases=(
+                AliasAssignment(
+                    id=uuid4(),
+                    namespace="ticker",
+                    venue="XNYS",
+                    value="SYN",
+                    instrument_id=security.id,
+                    effective=period,
+                ),
+            ),
+        ),
+    )
+
+    def admit(
+        name, *rows, basis="trade_date", original=True, stage="post", period=period
+    ):
+        source = str(uuid4())
+        statement = tmp_path / "statement.txt"
+        if isinstance(original, bytes):
+            statement.write_bytes(original)
+        else:
+            statement.write_text(f"Synthetic statement {source}\n" + json.dumps(rows))
+        scope = ImportScope(
+            owner_id=owner,
+            account_id=ids[name],
+            source_ref=source,
+            period=period,
+            basis=basis,
+            zone="America/New_York",
+            issued=period.end,
+            observed=datetime(2024, 8, 2, tzinfo=UTC),
+            rights="synthetic",
+            retain_until=None,
+            parser_version="canonical/1",
+            mapping_version="reviewed/1",
+            original=statement if original else None,
+        )
+        path = tmp_path / "fixture.csv"
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, HEADER.split(","))
+            writer.writeheader()
+            for i, row in enumerate(rows, 2):
+                writer.writerow(
+                    {
+                        "account_ref": str(ids[name]),
+                        "source_ref": source,
+                        "locator": f"page:1/item:{i}" if original else f"line:{i}",
+                        "group_ref": f"group-{i}",
+                        "effective_date": "2024-06-20",
+                        "currency": "USD",
+                        "details_json": "{}",
+                    }
+                    | row
+                )
+        p = preview(db, path, scope)
+        if stage == "preview":
+            return p
+        batch = approve(db, p.id, p.revision)
+        if stage == "post":
+            assert not batch.quarantines
+            post(db, batch, batch.revision)
+        return batch
+
+    def cut(names="A", instant=T):
+        return Cut(
+            as_of=datetime.fromisoformat(instant),
+            scope=tuple(ids[n] for n in names),
+            known_revision=db.execute("SELECT revision FROM owner").fetchone()[0],
+        )
+
+    return SimpleNamespace(admit=admit, cut=cut, ids=ids, owner=owner)
+
+
+@pytest.fixture
+def boundary_case(db, ledger):
+    ledger.admit("A", DEPOSIT, OPEN, BUY, SETTLE)
+    ledger.admit("A", control("19"), control("4", "units"))
+    ledger.admit("B", DEPOSIT, control("100.01"))
+    ledger.admit("C", DEPOSIT, control("100", cut=EARLY))
+
+    cut = ledger.cut("ABC")
+    before = replay(db, cut)
+    fill = next(e for e in before.events if e.data.kind == "buy")
+    assert fill.instant.astimezone(ZoneInfo("Australia/Sydney")).date() == date(
+        2024, 7, 1
+    )
+    assert before.pending == (fill.logical_id,)
+    result = reconcile(db, cut)
+    assert "bridge_missing" in {c.reason for c in result.checks}
+    labels = {v: k for k, v in ledger.ids.items()}
+    (difference,) = [c for c in result.checks if c.reason == "difference"]
+    assert difference.commodity == "USD"
+    return SimpleNamespace(
+        verified_accounts={labels[i] for i in result.verified_accounts},
+        excluded={labels[i] for i in result.excluded},
+        unexplained_usd=str(difference.delta),
+        basis_verified=next(
+            s for s in result.statuses if s.account_id == ledger.ids["A"]
+        ).basis
+        == "verified",
+        no_plugs=replay(db, ledger.cut("ABC")) == before and len(before.events) == 5,
+    )
+
+
+def test_boundary(boundary_case):
+    r = boundary_case
+    assert r.verified_accounts == {"A"} and r.excluded == {"B", "C"}
+    assert r.unexplained_usd == "0.01" and not r.basis_verified and r.no_plugs
+
+
+@pytest.mark.parametrize(
+    ("rounding", "statement", "residual", "accepted"),
+    [
+        (None, "100.00", "-0.005", False),
+        ("half_even", "100.00", "-0.005", True),
+        ("half_up", "100.01", "0.005", True),
+        ("half_even", "100.01", "0.005", False),
+    ],
+)
+def test_round_once_after_sum(db, ledger, rounding, statement, residual, accepted):
+    ledger.admit(
+        "A",
+        DEPOSIT | {"gross": "50.003"},
+        DEPOSIT | {"gross": "50.002", "external_id": "second"},
+        control(statement, rounding=rounding),
+    )
+    result = reconcile(db, ledger.cut())
+    (check,) = result.checks
+    assert (check.expected, check.actual, check.delta) == (
+        Decimal("100.005"),
+        Decimal(statement),
+        Decimal(residual),
+    )
+    assert check.rounding == rounding and check.precision == 2
+    assert bool(result.verified_accounts) == accepted
+
+
+def test_union_missing_controls_and_ledger_are_not_zero(db, ledger):
+    ledger.admit("A", DEPOSIT, control("0") | {"currency": "AUD"})
+    result = reconcile(db, ledger.cut())
+    assert {(c.commodity, c.reason, c.expected, c.actual) for c in result.checks} == {
+        ("USD", "missing_control", None, None),
+        ("AUD", "missing_ledger", None, Decimal(0)),
+    }
+    assert result.coverage == "unavailable" and not result.verified_accounts
+    assert reconcile(db, ledger.cut("")).coverage == "unavailable"
+
+
+@pytest.mark.parametrize("exhaustive", [True, False])
+def test_exhaustive_statement_only_implies_omitted_zero(db, ledger, exhaustive):
+    ledger.admit(
+        "A",
+        DEPOSIT,
+        {"kind": "opening_cash", "gross": "0", "currency": "AUD"},
+        control("100", exhaustive=exhaustive),
+    )
+    result = reconcile(db, ledger.cut())
+    aud = next(c for c in result.checks if c.commodity == "AUD")
+    assert (
+        aud.implied_zero == exhaustive and bool(result.verified_accounts) == exhaustive
+    )
+    assert aud.actual == (Decimal(0) if exhaustive else None)
+    (status,) = result.statuses
+    assert status.quantity == "unavailable" and status.award == "unavailable"
+    assert status.availability == status.valuation == "unavailable"
+
+
+def decision(ledger, action, **kwargs):
+    return Resolution(
+        owner_id=ledger.owner,
+        account_id=ledger.ids["A"],
+        action=action,
+        reason="reviewed synthetic evidence",
+        expected_revision=ledger.cut().known_revision,
+        **(
+            {
+                "starts_at": datetime.fromisoformat(T),
+                "ends_at": datetime.fromisoformat(T),
+            }
+            | kwargs
+        ),
+    )
+
+
+def test_earlier_control_needs_reviewed_stream_coverage_to_t(db, ledger):
+    old = ledger.admit("A", DEPOSIT, control("100", cut=EARLY))
+    movement = ledger.admit(
+        "A",
+        DEPOSIT | {"effective_date": "2024-06-29", "gross": "1", "external_id": "flow"},
+    )
+    other = ledger.admit("B", DEPOSIT)
+    args = {
+        "control_id": old.controls[0].id,
+        "starts_at": datetime.fromisoformat(EARLY),
+    }
+
+    def bridge(batch, **extra):
+        return decision(
+            ledger,
+            "add_evidence",
+            complete=True,
+            evidence_id=batch.groups[0].rows[0].id,
+            **(args | extra),
+        )
+
+    for invalid in (
+        bridge(old),
+        bridge(other),
+        bridge(movement, starts_at=datetime.fromisoformat("2024-06-29T00:00:00Z")),
+    ):
+        with pytest.raises(ValueError):
+            resolve_gap(db, invalid)
+    resolve_gap(
+        db, bridge(movement, ends_at=datetime.fromisoformat("2024-06-30T04:00:00Z"))
+    )
+    prior = ledger.cut()
+    resolve_gap(db, bridge(movement))
+    assert reconcile(db, prior).checks[0].reason == "bridge_missing"
+    result = reconcile(db, ledger.cut())
+    (c,) = result.checks
+    assert result.verified_accounts == (ledger.ids["A"],)
+    assert (c.expected, c.actual, c.projected) == (
+        Decimal(100),
+        Decimal(100),
+        Decimal(101),
+    )
+    assert c.coverage_id == result.decisions[-1].id
+    assert not reconcile(
+        db, ledger.cut(instant="2024-07-01T04:00:01Z")
+    ).verified_accounts
+    ledger.admit("A", control("101.01"))
+    assert reconcile(db, ledger.cut()).checks[0].reason == "difference"
+
+
+def test_ties_correction_exclusion_and_stale_preview(db, ledger):
+    from psycopg.errors import CheckViolation
+
+    first = ledger.admit("A", DEPOSIT, control("100.01"))
+    stale = ledger.admit("A", control("100"), stage="preview")
+    ack = decision(ledger, "acknowledge")
+    resolve_gap(db, ack)
+    with pytest.raises(ValueError, match="stale"):
+        approve(db, stale.id, stale.revision)
+    assert reconcile(db, ledger.cut()).checks[0].reason == "difference"
+    second = ledger.admit("A", control("100"))
+    tie = ledger.cut()
+    assert {c.reason for c in reconcile(db, tie).checks} == {"conflict"}
+    args = {"control_id": first.controls[0].id, "evidence_id": second.controls[0].id}
+    correction = decision(ledger, "correct", **args)
+    resolve_gap(db, correction)
+    with pytest.raises(ValueError, match="stale"):
+        resolve_gap(db, correction)
+    with pytest.raises(ValueError, match="superseded"):
+        resolve_gap(db, decision(ledger, "correct", **args))
+    ledger.admit("A", control("100"))
+    before = ledger.cut()
+    checks = reconcile(db, before).checks
+    assert len(checks) == 2 and all(c.reason is None for c in checks)
+    resolve_gap(db, decision(ledger, "exclude"))
+    assert "owner_excluded" in reconcile(db, ledger.cut()).statuses[0].reasons
+    assert reconcile(db, before).verified_accounts == (ledger.ids["A"],)
+    assert not reconcile(db, tie).verified_accounts
+    with pytest.raises(CheckViolation, match="immutable"), db.transaction():
+        db.execute("DELETE FROM gap_resolution")
+
+
+def test_verified_opening_replaced_without_stacking_or_inventing_history(db, ledger):
+    ledger.admit(
+        "A", {"kind": "opening_cash", "gross": "100", "effective_date": "2024-06-21"}
+    )
+    assert not reconcile(db, ledger.cut()).verified_accounts
+    ledger.admit("A", control("100"))
+    prior = ledger.cut()
+    (seed,) = replay(db, prior).events
+    history = ledger.admit("A", DEPOSIT, stage="approve")
+    replace_opening(db, history, seed.id, "reviewed history", history.revision)
+    for cut in (prior, ledger.cut()):
+        result = reconcile(db, cut)
+        assert result.checks[0].expected == Decimal(100)
+        assert result.verified_accounts == (ledger.ids["A"],)
+        assert result.statuses[0].history == "incomplete"
+        assert "history_unproven" in result.statuses[0].reasons
+    assert replay(db, ledger.cut()).events[0].data.kind == "deposit"
+
+
+def test_unposted_control_and_standalone_csv_cannot_verify(db, ledger):
+    ledger.admit("A", DEPOSIT)
+    batch = ledger.admit("A", control("100"), original=False, stage="approve")
+    assert reconcile(db, ledger.cut()).checks[0].reason == "missing_control"
+    post(db, batch, batch.revision)
+    assert reconcile(db, ledger.cut()).checks[0].reason == "independence_missing"
+
+
+def test_documented_local_day_end_is_exclusive(db, ledger):
+    ledger.admit("A", DEPOSIT, control("100", cut=None, reference="local_day_end"))
+    assert reconcile(db, ledger.cut()).verified_accounts
+    ledger.admit(
+        "A",
+        BUY
+        | {
+            "effective_date": "2024-07-01",
+            "details_json": '{"price":"40","executed_at":"2024-07-01T00:00:00-04:00"}',
+        },
+    )
+    c = next(c for c in reconcile(db, ledger.cut()).checks if c.dimension == "cash")
+    assert c.statement_at == datetime.fromisoformat(T)
+    assert c.reason == "cut_ambiguous" and c.expected == Decimal(100)
+    ledger.admit("B", DEPOSIT, control("100", cut=None))
+    assert reconcile(db, ledger.cut("B")).checks[0].reason == "cut_unknown"
+
+
+@pytest.mark.parametrize(
+    ("fill", "pending_units", "pending_cash"),
+    [
+        (BUY, "2", "-81"),
+        (BUY | {"kind": "sell", "quantity": "-2", "gross": "80"}, "-2", "79"),
+    ],
+)
+def test_pending_signed_units_cash_and_direct_availability(
+    db, ledger, fill, pending_units, pending_cash
+):
+    ledger.admit("A", DEPOSIT, OPEN, fill)
+    ledger.admit(
+        "A",
+        control("100", basis="settled"),
+        control("2", "units", "settled"),
+        basis="settled",
+    )
+    result = reconcile(db, ledger.cut())
+    assert not result.verified_accounts
+    assert {
+        c.dimension
+        for c in result.checks
+        if c.reason == "missing_control" and c.basis == "pending"
+    } == {"units", "cash"}
+    ledger.admit(
+        "A",
+        control(pending_cash, basis="pending"),
+        control(pending_units, "units", "pending"),
+        basis="pending",
+    )
+    ledger.admit("A", control("10", basis="available"), basis="available")
+    result = reconcile(db, ledger.cut())
+    assert result.verified_accounts == (ledger.ids["A"],)
+    assert result.statuses[0].availability == "observed"
+    c = next(c for c in result.checks if c.basis == "available")
+    assert c.actual == Decimal(10) and c.expected is c.projected is None
+
+
+@pytest.mark.parametrize(
+    ("due", "reason"),
+    [("", "settlement_unknown"), ("2024-06-30", "settlement_overdue")],
+)
+def test_missing_settlement_blocks_matching_trade_controls(db, ledger, due, reason):
+    ledger.admit(
+        "A",
+        DEPOSIT,
+        BUY | {"settlement_date": due},
+        control("19"),
+        control("2", "units"),
+    )
+    result = reconcile(db, ledger.cut())
+    assert not result.verified_accounts and reason in result.statuses[0].reasons
+
+
+def award(action, day, amount):
+    return OPEN | {
+        "kind": "award",
+        "external_id": action,
+        "effective_date": f"2024-06-{day:02d}",
+        "quantity": amount,
+        "details_json": json.dumps(
+            {"plan": "p", "grant": "g", "tranche": "a", "action": action}
+        ),
+    }
+
+
+def test_award_only_is_memo_and_measure_must_be_explicit(db, ledger):
+    allocation = award("allocation", 10, "10")
+    outstanding = control(
+        "10", "award", tranche="a", component="outstanding_undelivered"
+    )
+    ledger.admit("A", allocation, outstanding)
+    result = reconcile(db, ledger.cut())
+    assert result.coverage == "unavailable" and result.statuses[0].award == "verified"
+
+
+def test_ambiguous_award_measure(db, ledger):
+    ledger.admit(
+        "B", award("allocation", 10, "10"), control("10", "award", tranche="a")
+    )
+    assert reconcile(db, ledger.cut("B")).checks[0].reason == "measure_unknown"
+
+
+def test_award_without_double_subtraction(db, ledger):
+    ledger.admit(
+        "C",
+        award("allocation", 10, "10"),
+        award("vest", 11, "9"),
+        award("withholding", 12, "1"),
+        award("delivery", 13, "6"),
+        award("lapse", 14, "1"),
+        control("2", "award", tranche="a", component="outstanding_undelivered"),
+        control("6", "units"),
+    )
+    result = reconcile(db, ledger.cut("C"))
+    assert result.verified_accounts == (ledger.ids["C"],)
+    assert {(c.dimension, c.expected) for c in result.checks} == {
+        ("units", Decimal(6)),
+        ("award", Decimal(2)),
+    }
+
+
+def test_void_invalidates_reviewed_bridge(db, ledger):
+    from desk.journal import void
+
+    old = ledger.admit("A", DEPOSIT, control("100", cut=EARLY))
+    move = ledger.admit(
+        "A", DEPOSIT | {"effective_date": "2024-06-29", "external_id": "later"}
+    )
+    bridge = decision(
+        ledger,
+        "add_evidence",
+        complete=True,
+        control_id=old.controls[0].id,
+        starts_at=datetime.fromisoformat(EARLY),
+        evidence_id=move.groups[0].rows[0].id,
+    )
+    resolve_gap(db, bridge)
+    prior = ledger.cut()
+    void(db, replay(db, prior).events[-1].id, "reviewed void", prior.known_revision)
+    assert reconcile(db, prior).verified_accounts
+    assert reconcile(db, ledger.cut()).checks[0].reason == "bridge_missing"
+    with pytest.raises(ValueError):
+        resolve_gap(
+            db,
+            bridge.model_copy(
+                update={"expected_revision": ledger.cut().known_revision}
+            ),
+        )
+
+
+def test_unrelated_future_row_cannot_supply_bridge(db, ledger):
+    old = ledger.admit("A", DEPOSIT, control("100", cut=EARLY))
+    move = ledger.admit(
+        "A", DEPOSIT | {"effective_date": "2024-07-05", "external_id": "later"}
+    )
+    with pytest.raises(ValueError):
+        resolve_gap(
+            db,
+            decision(
+                ledger,
+                "add_evidence",
+                complete=True,
+                control_id=old.controls[0].id,
+                starts_at=datetime.fromisoformat(EARLY),
+                evidence_id=move.groups[0].rows[0].id,
+            ),
+        )
+
+
+def test_quarantined_rows_and_unavailable_original_block_verification(db, ledger):
+    valid = ledger.admit("A", DEPOSIT, control("100"))
+    held = ledger.admit("A", {"kind": "unsupported"}, stage="approve")
+    post(db, held, held.revision)
+    (status,) = reconcile(db, ledger.cut()).statuses
+    assert "quarantine" in status.reasons and not status.eligible
+    db.execute(
+        "UPDATE blob SET unavailable_at=clock_timestamp() WHERE digest=%s",
+        (valid.original_digest,),
+    )
+    result = reconcile(db, ledger.cut())
+    assert result.checks[0].reason == "evidence_unavailable"
+
+
+def test_basis_mismatch_and_future_statements_never_verify(db, ledger):
+    ledger.admit("A", DEPOSIT, control("100", basis="settled"))
+    assert reconcile(db, ledger.cut()).checks[0].reason == "basis_mismatch"
+    ledger.admit("B", DEPOSIT, control("100"))
+    assert reconcile(db, ledger.cut("B", EARLY)).checks[0].reason == "missing_control"
+
+
+def test_bridge_needs_explicit_completeness_and_full_original_interval(db, ledger):
+    old = ledger.admit("A", DEPOSIT, control("100", cut=EARLY))
+    stale = ledger.admit("A", control("100", cut=EARLY))
+    partial = ledger.admit(
+        "A",
+        DEPOSIT | {"effective_date": "2024-06-29", "external_id": "flow"},
+        period=Interval(start=date(2024, 6, 29), end=date(2024, 7, 2)),
+    )
+    args = {
+        "starts_at": datetime.fromisoformat(EARLY),
+        "control_id": old.controls[0].id,
+        "evidence_id": partial.groups[0].rows[0].id,
+    }
+    with pytest.raises(ValueError, match="completeness"):
+        resolve_gap(db, decision(ledger, "add_evidence", **args))
+    with pytest.raises(ValueError, match="interval"):
+        resolve_gap(db, decision(ledger, "add_evidence", complete=True, **args))
+    args["evidence_id"] = stale.controls[0].id
+    with pytest.raises(ValueError, match="movement"):
+        resolve_gap(db, decision(ledger, "add_evidence", complete=True, **args))
+    assert not reconcile(db, ledger.cut()).verified_accounts
+
+
+@pytest.mark.parametrize("remove", [True, False])
+def test_active_evidence_is_rechecked_between_runs(db, ledger, tmp_path, remove):
+    batch = ledger.admit("A", DEPOSIT)
+    ledger.admit("A", control("100"))
+    cut = ledger.cut()
+    assert reconcile(db, cut).verified_accounts
+    original = tmp_path / "blobs" / batch.original_digest
+    if remove:
+        original.unlink()
+    else:
+        original.write_bytes(b"changed")
+    result = reconcile(db, cut)
+    assert (
+        not result.verified_accounts
+        and "evidence_unavailable" in result.statuses[0].reasons
+    )
+
+
+def test_seed_csv_repackaged_as_original_is_not_independent(db, ledger, tmp_path):
+    seed = ledger.admit("A", {"kind": "opening_cash", "gross": "100"}, original=False)
+    seed_csv = (tmp_path / "blobs" / seed.digest).read_bytes()
+    ledger.admit("A", control("100"), original=seed_csv)
+    result = reconcile(db, ledger.cut())
+    assert (
+        not result.verified_accounts
+        and result.checks[0].reason == "independence_missing"
+    )
+
+
+def test_unmatched_and_dependent_transfer_do_not_verify(db, ledger):
+    def leg(other, gross):
+        return {
+            "kind": "transfer",
+            "gross": gross,
+            "external_id": "pair",
+            "effective_date": "2024-06-22",
+            "details_json": json.dumps(
+                {"counterparty_ref": str(ledger.ids[other]), "reference": "pair"}
+            ),
+        }
+
+    ledger.admit("A", DEPOSIT, leg("B", "-20"), control("80"))
+    status = reconcile(db, ledger.cut()).statuses[0]
+    assert not status.eligible and "transfer_unmatched" in status.reasons
+    ledger.admit("B", leg("A", "20"), control("20.01"))
+    result = reconcile(db, ledger.cut("AB"))
+    assert not result.verified_accounts
+    source = next(s for s in result.statuses if s.account_id == ledger.ids["A"])
+    assert source.cash == "verified" and "transfer_dependency" in source.reasons
+
+
+def test_settlement_moves_compartments_but_not_net_cash(db, ledger):
+    ledger.admit("A", DEPOSIT, BUY, SETTLE)
+    after = "2024-07-03T04:00:00Z"
+    ledger.admit(
+        "A",
+        control("19", basis="settled", cut=after) | {"effective_date": "2024-07-02"},
+        control("2", "units", "settled", after) | {"effective_date": "2024-07-02"},
+        basis="settled",
+    )
+    result = reconcile(db, ledger.cut(instant=after))
+    assert result.verified_accounts
+    assert {(c.dimension, c.expected) for c in result.checks} == {
+        ("cash", Decimal(19)),
+        ("units", Decimal(2)),
+    }
