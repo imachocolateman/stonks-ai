@@ -13,7 +13,9 @@ ZERO = Decimal(0)
 
 
 class Income(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+    model_config = ConfigDict(
+        strict=True, frozen=True, extra="forbid", hide_input_in_errors=True
+    )
     starts_at: datetime
     ends_at: datetime
     # Observed subtotals, not whole-window estimates. Null on missing FX.

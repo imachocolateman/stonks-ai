@@ -22,6 +22,7 @@ from desk import evidence, reconcile
 from desk.db import DB, ID, Cut
 from desk.journal import Book, replay
 from desk.performance import (
+    BenchmarkRole,
     BenchmarkTerms,
     DistributionQuote,
     EventFX,
@@ -266,7 +267,10 @@ def _reviews(db: DB, owner: ID, cut: Cut) -> tuple[IntervalReview, ...]:
                   -- Corrections may change prior dates or linked allocations.
                   -- A new, strictly later movement leaves this interval intact.
                   AND (e.version>1 OR (e.movement #>> '{details,kind}') IN ('classification','basis_adjustment','drp')
-                    OR (e.movement->>'effective_date')::date::timestamp AT TIME ZONE d.zone <= r.ends_at))
+                    OR CASE WHEN e.movement #>> '{details,executed_at}' IS NOT NULL
+                       THEN (e.movement #>> '{details,executed_at}')::timestamptz <= r.ends_at
+                       ELSE (e.movement->>'effective_date')::date::timestamp AT TIME ZONE d.zone < r.ends_at
+                       END))
             ORDER BY revision""",
             (owner, cut.known_revision, list(cut.scope), cut.as_of, cut.known_revision),
         ).fetchall()
@@ -274,7 +278,41 @@ def _reviews(db: DB, owner: ID, cut: Cut) -> tuple[IntervalReview, ...]:
     return tuple(r for r in reviews if _continuous(db, owner, cut, r))
 
 
-def _terms(db: DB, owner: ID, cut: Cut, revision: int) -> tuple[BenchmarkTerms, ...]:
+def _benchmark_inputs(
+    db: DB, owner: ID, cut: Cut, start: datetime
+) -> tuple[tuple[BenchmarkTerms, ...], tuple[BenchmarkRole, ...]]:
+    opening = scope_at(db, owner, start.date(), cut.known_revision)
+    if not opening:
+        return (), ("active", "portfolio")
+    # A temporary or expiring mandate can change one role entirely between
+    # samples. Resolve the winning version at every boundary, not just close.
+    boundaries = db.execute(
+        """SELECT DISTINCT unnest(ARRAY[lower(effective),upper(effective)])
+        FROM mandate_version WHERE owner_id=%s AND revision<=%s""",
+        (owner, cut.known_revision),
+    )
+    breaks: set[BenchmarkRole] = set()
+    for (day,) in boundaries:
+        if not day or not start.date() < day <= cut.as_of.date():
+            continue
+        state = scope_at(db, owner, day, cut.known_revision)
+        if (
+            not state
+            or state.mandate.portfolio_benchmark_id
+            != opening.mandate.portfolio_benchmark_id
+        ):
+            breaks.add("portfolio")
+        if (
+            not state
+            or state.mandate.active_benchmark_id != opening.mandate.active_benchmark_id
+        ):
+            breaks.add("active")
+    return _terms(db, owner, cut, start, opening.revision), tuple(sorted(breaks))
+
+
+def _terms(
+    db: DB, owner: ID, cut: Cut, start: datetime, revision: int
+) -> tuple[BenchmarkTerms, ...]:
     result = {}
     for (payload,) in db.execute(
         """SELECT payload::text FROM benchmark_terms
@@ -282,8 +320,12 @@ def _terms(db: DB, owner: ID, cut: Cut, revision: int) -> tuple[BenchmarkTerms, 
         (owner, cut.known_revision, revision),
     ):
         t = BenchmarkTerms.model_validate_json(payload)
-        if set(t.scope) == set(cut.scope) and t.ends_at == cut.as_of:
-            result[t.instrument_id, t.starts_at] = t
+        if (
+            set(t.scope) == set(cut.scope)
+            and t.starts_at == start
+            and t.ends_at == cut.as_of
+        ):
+            result[t.instrument_id] = t
     return tuple(
         t
         for t in result.values()
@@ -301,8 +343,6 @@ def _payout_quotes(
     result = []
     sampled = {p.cut.as_of for p in points}
     for terms in policy.terms:
-        if terms.starts_at != points[0].cut.as_of:
-            continue
         with db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
                 """SELECT id,issuer_id,security_class,kind,quote_currency,quote_unit,multiplier
@@ -355,11 +395,32 @@ def _rates(marks: _Observations, book: Book) -> tuple[EventFX, ...]:
     return tuple(result)
 
 
+def _staggered(result: reconcile.Reconciliation) -> bool:
+    # T7 also reports no_verified_assets for a wholly unbridged account,
+    # and history_unproven for opening seeds (checked separately by score).
+    absent = set()
+    for status in result.statuses:
+        reasons = set(status.reasons) - {"history_unproven", "no_verified_assets"}
+        if status.eligible and not reasons:
+            continue
+        if reasons == {"bridge_missing"}:
+            absent.add(status.account_id)
+        elif reasons != {"transfer_dependency"}:
+            return False
+    return bool(absent) and not any(
+        c.account_id in absent
+        and c.statement_at == result.cut.as_of
+        and c.basis != "available"
+        for c in result.checks
+    )
+
+
 def _points(
     db: DB, book: Book, sources: dict, closing: Valuation
 ) -> tuple[Valuation, ...]:
     # Start at the first independently reconciled common statement sample.
-    # Later missing samples remain visible; never choose a more flattering start.
+    # Keep later discrepancies, but a statement for only part of the scope
+    # does not supply a consolidated sample or establish a flow boundary.
     cut = book.cut
     active, _ = reconcile._active_sources(
         sources, closing.reconciliation.decisions, cut.as_of
@@ -376,6 +437,8 @@ def _points(
             continue
         result = reconcile.reconcile(db, cut.model_copy(update={"as_of": at}))
         if not points and (result.excluded or not result.verified_accounts):
+            continue
+        if result.excluded and _staggered(result):
             continue
         points.append(value(db, result))
     return (*points, closing)
@@ -402,10 +465,12 @@ def report(db: DB, cut: Cut) -> Report:
         points = _points(db, book, sources, closing)
         snapshot = scope_at(db, owner, cut.as_of.date(), cut.known_revision)
         if snapshot:
+            terms, breaks = _benchmark_inputs(db, owner, cut, points[0].cut.as_of)
             policy = ScoreMandate(
                 **snapshot.mandate.model_dump(),
                 reviews=_reviews(db, owner, cut),
-                terms=_terms(db, owner, cut, snapshot.revision),
+                terms=terms,
+                benchmark_breaks=breaks,
             )
             _, caps, _ = _policies(db, owner, book, closing.reconciliation)
             marks = _Observations(db, owner, cut, caps)

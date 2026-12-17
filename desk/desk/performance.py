@@ -26,6 +26,7 @@ ZERO = Decimal(0)
 ONE = Decimal(1)
 Digest = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 Stream = Literal["capital", "income", "costs"]
+BenchmarkRole = Literal["portfolio", "active"]
 
 
 class _Record(BaseModel):
@@ -111,6 +112,7 @@ class ScoreMandate(Mandate):
 
     reviews: tuple[IntervalReview, ...] = ()
     terms: tuple[BenchmarkTerms, ...] = ()
+    benchmark_breaks: tuple[BenchmarkRole, ...] = ()
     event_fx: tuple[EventFX, ...] = ()
     payout_quotes: tuple[DistributionQuote, ...] = ()
 
@@ -176,7 +178,8 @@ def _xirr(cash: dict[date, Decimal]) -> tuple[Decimal | None, str | None]:
     return None, "nonconvergent"
 
 
-# Boundary instant determines TWR membership; retain original dates for XIRR.
+# TWR uses the boundary instant. XIRR dates timed fills on the same UTC
+# calendar as the endpoints and retains source dates for date-only flows.
 Flows = tuple[tuple[Event, Decimal], ...]
 
 
@@ -194,7 +197,7 @@ def _returns(
     cash[end.date()] += closing
     for e, amount in flows:
         movements[e.visible_at] += amount
-        cash[e.data.effective_date] -= amount
+        cash[e.instant.date() if e.instant else e.data.effective_date] -= amount
     irr, why = (
         _xirr(cash) if end - start >= timedelta(days=365) else (None, "short_period")
     )
@@ -322,10 +325,19 @@ def _performance(
     points: tuple[Valuation, ...],
     flows: Flows,
     mandate: ScoreMandate,
-    key: ID | None,
+    role: BenchmarkRole,
     boundary_ok: bool = True,
 ) -> Performance:
     result = _returns({p.cut.as_of: p.nav_aud for p in points}, flows, boundary_ok)
+    if role in mandate.benchmark_breaks:
+        return Performance(
+            **result.model_dump(), benchmark_reason="benchmark_mandate_discontinuous"
+        )
+    key = (
+        mandate.portfolio_benchmark_id
+        if role == "portfolio"
+        else mandate.active_benchmark_id
+    )
     start, end = points[0].cut, points[-1].cut
     elected = [
         t
@@ -541,9 +553,7 @@ def _capital(
         return Performance(reasons=("flow_unproven",))
     cash_ids = {e.logical_id for e, _ in flows}
     good = good and all(_unambiguous(e, book, cash_ids) for e, _ in flows)
-    return _performance(
-        points, tuple(flows), mandate, mandate.portfolio_benchmark_id, good
-    )
+    return _performance(points, tuple(flows), mandate, "portfolio", good)
 
 
 def _active(
@@ -626,9 +636,7 @@ def _active(
         and (e.instant is not None or _unambiguous(e, book, set()))
         for e, _ in flows
     )
-    return _performance(
-        tuple(samples), tuple(flows), mandate, mandate.active_benchmark_id, good
-    )
+    return _performance(tuple(samples), tuple(flows), mandate, "active", good)
 
 
 def score(points: tuple[Valuation, ...], book: Book, mandate: Mandate) -> Scorecard:

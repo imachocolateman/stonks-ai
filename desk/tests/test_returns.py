@@ -4,12 +4,15 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from types import SimpleNamespace
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import ValidationError
 
 from desk import evidence
 from desk.db import Cut
 from desk.imports import HEADER, ImportScope, Movement, approve, preview
+from desk.income import Income
 from desk.journal import Book, Event, Posting, post
 from desk.performance import BenchmarkTerms, Distribution, ScoreMandate, score
 from desk.reconcile import Check, Reconciliation, Status
@@ -95,12 +98,15 @@ def event(
     qty=None,
     fee=None,
     currency="AUD",
+    zone="UTC",
     ref=None,
     **details,
 ):
     data = Movement(
         external_id=ref,
-        effective_date=(at - DAY).date(),
+        effective_date=details["executed_at"].astimezone(ZoneInfo(zone)).date()
+        if "executed_at" in details
+        else (at - DAY).date(),
         settlement_date=None,
         instrument_ref="XASX:SYN" if symbol else None,
         quantity=qty,
@@ -117,7 +123,7 @@ def event(
         group_ref="g",
         revision=2,
         version=1,
-        zone="UTC",
+        zone=zone,
         locator="line:2",
         instrument_id=symbol,
         data=data,
@@ -540,16 +546,29 @@ def ledger(db, tmp_path, monkeypatch):
     def rev():
         return db.execute("SELECT revision FROM owner").fetchone()[0]
 
-    def cut(at=END):
-        return Cut(as_of=at, scope=(ACCOUNT,), known_revision=rev())
+    def cut(at=END, scope=(ACCOUNT,)):
+        return Cut(as_of=at, scope=scope, known_revision=rev())
 
-    def admit(*rows):
+    def update(start, end, mandate=MANDATE, accounts=(account,)):
+        return onboard(
+            db,
+            MandateDraft(
+                owner_id=owner,
+                expected_revision=rev(),
+                effective=Interval(start=start.date(), end=end.date()),
+                accounts=accounts,
+                restrictions=(),
+                mandate=mandate,
+            ),
+        )
+
+    def admit(*rows, account=ACCOUNT):
         ref = str(uuid4())
         original = tmp_path / "statement"
         original.write_text(ref + json.dumps(rows))
         scope = ImportScope(
             owner_id=owner,
-            account_id=ACCOUNT,
+            account_id=account,
             source_ref=ref,
             period=period,
             basis="trade_date",
@@ -569,7 +588,7 @@ def ledger(db, tmp_path, monkeypatch):
             for n, row in enumerate(rows, 1):
                 writer.writerow(
                     {
-                        "account_ref": str(ACCOUNT),
+                        "account_ref": str(account),
                         "source_ref": ref,
                         "external_id": str(uuid4()),
                         "locator": f"page:1/item:{n}",
@@ -585,18 +604,25 @@ def ledger(db, tmp_path, monkeypatch):
             "SELECT id FROM document WHERE source_ref=%s", (ref,)
         ).fetchone()[0]
 
-    def review(doc, streams=("capital", "income", "costs"), start=START):
+    def review(
+        doc,
+        streams=("capital", "income", "costs"),
+        start=START,
+        *,
+        account=ACCOUNT,
+        end=END,
+    ):
         for stream in streams:
             record_review(
                 db,
                 owner,
                 rev(),
-                account_id=ACCOUNT,
+                account_id=account,
                 document_id=doc,
                 locator="page:1/item:1",
                 stream=stream,
                 starts_at=start,
-                ends_at=END,
+                ends_at=end,
                 complete=True,
             )
 
@@ -613,6 +639,8 @@ def ledger(db, tmp_path, monkeypatch):
 
     return SimpleNamespace(
         owner=owner,
+        account=account,
+        update=update,
         cut=cut,
         admit=admit,
         review=review,
@@ -1036,26 +1064,218 @@ def test_supersession_is_not_part_of_the_historical_digest(db, ledger):
         pin_review(db, x.owner, x.rev(), before.digest)
 
 
-def test_adjacent_reviews_survive_later_nonoverlapping_activity(db, ledger):
+@pytest.mark.parametrize(
+    "mid_statement,days_later", [(True, 10), (False, 1), (True, 1)]
+)
+def test_adjacent_reviews_survive_later_nonoverlapping_activity(
+    db, ledger, mid_statement, days_later
+):
     x = ledger
     mid = START + 60 * DAY
     x.admit(row("opening_cash", START, "100"))
-    doc = x.admit(control(START, "100"), control(mid, "100"))
-    for stream in ("capital", "income", "costs"):
-        record_review(
+    first = [control(START, "100")]
+    if mid_statement:
+        first.append(control(mid, "100"))
+    doc = x.admit(*first)
+    x.review(doc, end=mid)
+    # row() takes the exclusive day end: +1 posts on mid's local date.
+    x.admit(row("fee", mid + days_later * DAY, "-1"))
+    second = x.admit(control(END, "99"))
+    incomplete = report(db, x.cut())
+    assert len(incomplete.mandate.reviews) == 3
+    assert incomplete.scorecard.change is incomplete.scorecard.income.pre_tax is None
+    x.review(second, start=mid)
+    current = report(db, x.cut())
+    assert len(current.mandate.reviews) == 6
+    result = current.scorecard
+    if mid_statement and days_later == 1:
+        # T4/T7 still treat an exact midnight sample as ambiguous.
+        check = current.points[1].reconciliation
+        assert (
+            check.excluded == (ACCOUNT,)
+            and "cut_ambiguous" in check.statuses[0].reasons
+        )
+        assert result.change is result.twr is result.income.pre_tax is None
+    else:
+        assert result.income.pre_tax == result.change == -1
+
+
+@pytest.mark.parametrize("minutes_later,retained", [(0, False), (1, True)])
+def test_review_uses_exact_fill_instant(db, ledger, minutes_later, retained):
+    x = ledger
+    mid = START + 60 * DAY + timedelta(hours=12)
+    x.admit(row("opening_cash", START, "100"))
+    x.review(x.admit(control(START, "100")), end=mid)
+    fill = mid + timedelta(minutes=minutes_later)
+    x.admit(
+        row(
+            "buy",
+            mid + DAY,
+            "-10",
+            units="1",
+            currency="USD",
+            fee="0",
+            price="10",
+            executed_at=fill.isoformat(),
+        )
+    )
+    assert len(report(db, x.cut()).mandate.reviews) == (3 if retained else 0)
+
+
+def test_income_validation_hides_input():
+    income = run((point(START, 100), point(END, 100))).income
+    with pytest.raises(ValidationError) as exc:
+        Income.model_validate(income.model_dump() | {"pre_tax": "123.456"})
+    assert "pre_tax" in str(exc.value) and "123.456" not in str(exc.value)
+
+
+@pytest.mark.parametrize("zone", ["Australia/Sydney", "America/New_York"])
+@pytest.mark.parametrize("buy", [True, False])
+def test_active_xirr_nets_timed_fills_on_utc_boundary_date(zone, buy):
+    au = zone == "Australia/Sydney"
+    start = START - timedelta(minutes=30) if au else START
+    end = start + 365 * DAY
+    at = end - timedelta(minutes=15) if au else start + timedelta(hours=2)
+    opening = event(
+        START - DAY,
+        "opening_units",
+        None,
+        qty="10",
+        symbol=EQUITY.id,
+        ref="lot",
+        basis_aud="100",
+    )
+    # Same UTC date as the endpoint, but local execution is outside the UTC date range.
+    price = 11 if au else 10
+    qty = 1 if buy else -1
+    fill = event(
+        at,
+        "buy" if buy else "sell",
+        str(-qty * price),
+        symbol=EQUITY.id,
+        qty=str(qty),
+        price=str(price),
+        fee="0",
+        parcel_ref=None if buy else "lot",
+        zone=zone,
+        executed_at=at.astimezone(ZoneInfo(zone)),
+    )
+    assert not start.date() <= fill.data.effective_date <= end.date()
+    points = (
+        point(start, 200, active=(10, 10)),
+        point(end, 210 if au else 210 + qty, active=(10 + qty, 11)),
+    )
+    active = run(points, opening, fill).active
+    assert active.xirr is not None and abs(active.xirr - D(".1")) < D("1e-10")
+
+
+@pytest.mark.parametrize(
+    "case", ["quiet", "deposit", "transfer", "difference", "common"]
+)
+def test_consolidated_staggered_statement_cadence(db, ledger, case):
+    x = ledger
+    other = uuid4()
+    second = x.account.model_copy(
+        update={"id": other, "private_key": uuid4(), "masked_label": "B"}
+    )
+    x.update(START - DAY, END + DAY, accounts=(x.account, second))
+    mid = START + 31 * DAY
+    x.admit(row("opening_cash", START, "100"))
+    x.admit(row("opening_cash", START, "100"), account=other)
+    a = b = "100"
+    if case == "deposit":
+        x.admit(row("deposit", mid, "50"))
+        a = "150"
+    elif case == "transfer":
+        x.admit(
+            row("transfer", mid, "-20", reference="pair", counterparty_ref=str(other))
+        )
+        x.admit(
+            row("transfer", mid, "20", reference="pair", counterparty_ref=str(ACCOUNT)),
+            account=other,
+        )
+        a, b = "80", "120"
+    x.review(
+        x.admit(
+            control(START, "100"),
+            control(mid, "99" if case == "difference" else a),
+            control(END, a),
+        )
+    )
+    annual = [control(START, "100"), control(END, b)]
+    if case == "common":
+        annual.insert(1, control(mid, b))
+    x.review(x.admit(*annual, account=other), account=other)
+    current = report(db, x.cut(scope=(ACCOUNT, other)))
+    r = current.scorecard
+    if case == "difference":
+        assert "difference" in {
+            c.reason for c in current.points[1].reconciliation.checks
+        }
+        assert r.change is r.xirr is r.income.pre_tax is None
+        return
+    assert r.change == r.xirr == r.income.pre_tax == 0
+    assert len(current.points) == (3 if case == "common" else 2)
+    if case == "deposit":
+        assert r.twr is r.drawdown is None and "boundary_missing" in r.reasons
+    else:
+        assert r.twr == r.drawdown == 0
+
+
+@pytest.mark.parametrize("change", ["rollover", "portfolio", "active", "gap", "swap"])
+def test_report_preserves_only_continuous_benchmark_roles(db, ledger, change):
+    x = ledger
+    opening = MANDATE.model_copy(update={"active_benchmark_id": EQUITY.id})
+    election = x.update(START - DAY, END + DAY, opening)
+    x.admit(row("opening_units", START, units="10", basis_aud="100"))
+    x.review(x.admit(control(START, None, "10"), control(END, None, "10")))
+    for t in (START, END):
+        x.marks(
+            price(t, PASSIVE, 10),
+            price(t, EQUITY.id, 10).model_copy(update={"currency": "USD"}),
+            FX(**citation(t), currency="USD", aud_per_unit="1"),
+            Sleeve(
+                **citation(t),
+                account_id=ACCOUNT,
+                instrument_id=EQUITY.id,
+                sleeve="active",
+            ),
+        )
+    for key in (PASSIVE, EQUITY.id):
+        record_terms(
             db,
             x.owner,
             x.rev(),
-            account_id=ACCOUNT,
-            document_id=doc,
-            locator="page:1/item:1",
-            stream=stream,
-            starts_at=START,
-            ends_at=mid,
-            complete=True,
+            terms(
+                instrument_id=key,
+                mandate_revision=election,
+                election_digest=x.digest,
+                distribution_digest=x.digest,
+            ),
         )
-    x.admit(row("fee", mid + 10 * DAY, "-1"))
-    second = x.admit(control(END, "99"))
-    x.review(second, start=mid)
-    result = report(db, x.cut()).scorecard
-    assert result.income.pre_tax == result.change == -1
+    old = x.cut()
+    changes = {
+        "rollover": {"review_minutes": 30},
+        "portfolio": {"portfolio_benchmark_id": EQUITY.id},
+        "active": {"active_benchmark_id": PASSIVE},
+        "gap": {"active_benchmark_id": None},
+        "swap": {"portfolio_benchmark_id": EQUITY.id, "active_benchmark_id": PASSIVE},
+    }
+    # Changes between samples expire before close; a swap at close retains the same ID set.
+    start = END if change in ("rollover", "swap") else START + 60 * DAY
+    x.update(start, start + DAY, opening.model_copy(update=changes[change]))
+    before = report(db, old).scorecard
+    assert before.relative_twr == before.active.relative_twr == 0
+    current = report(db, x.cut())
+    assert {t.mandate_revision for t in current.mandate.terms} == {election}
+    r = current.scorecard
+    for metric, broken in (
+        (r, change in ("portfolio", "swap")),
+        (r.active, change in ("active", "gap", "swap")),
+    ):
+        assert metric.twr == metric.change == 0
+        if broken:
+            assert metric.relative_twr is metric.benchmark is None
+            assert metric.benchmark_reason == "benchmark_mandate_discontinuous"
+        else:
+            assert metric.relative_twr == 0 and metric.benchmark_reason is None
