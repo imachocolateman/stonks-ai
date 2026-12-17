@@ -15,7 +15,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict
 
-from desk import evidence
+from desk import evidence, transfers
 from desk.db import DB, ID, Cut
 from desk.imports import (
     Adjustment,
@@ -111,6 +111,8 @@ class Gap(_Record):
         "history_unproven",
         "pending_adjustment",
         "selection_missing",
+        "transfer_unmatched",
+        "compensation_value_missing",
     ]
 
 
@@ -119,16 +121,33 @@ class Book(_Record):
     events: tuple[Event, ...]
     gaps: tuple[Gap, ...]
     pending: tuple[ID, ...]
+    transfer_links: tuple[transfers.Transfer, ...] = ()
+    # Only for rebuilding transferred parcels; not activity in this scope.
+    origins: tuple[Event, ...] = ()
     available: None = None
     availability_reason: Literal["availability_unknown"] = "availability_unknown"
 
     def balance(
         self, compartment: str, commodity: Commodity, account_id: ID | None = None
     ) -> Decimal | None:
+        if compartment == "transit":
+            if account_id is not None:
+                return None
+            amounts = [
+                t.transit
+                for t in transfers.match(self)
+                if t.commodity == commodity
+                and t.source_id in self.cut.scope
+                and t.target_id in self.cut.scope
+            ]
+            with localcontext(prec=80):
+                return sum(amounts, Decimal(0)) if amounts else None
+        blocked = {g.logical_id for g in self.gaps if g.reason == "transfer_unmatched"}
         deltas = [
             p.delta
             for event in self.events
-            if account_id is None or event.account_id == account_id
+            if event.logical_id not in blocked
+            and (account_id is None or event.account_id == account_id)
             for p in event.postings
             if (p.compartment, p.commodity) == (compartment, commodity)
         ]
@@ -159,15 +178,15 @@ def _order(event: Event) -> tuple:
     )
 
 
-def _history(db: DB, accounts: tuple[ID, ...], revision: int) -> list[Event]:
+def _history(db: DB, revision: int) -> list[Event]:
     """Read stored lines, not regenerated templates. Filter versions before time."""
-    params = {"accounts": list(accounts), "revision": revision}
+    params = {"revision": revision}
     with db.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
             """
             WITH latest AS (
                 SELECT DISTINCT ON (logical_id) * FROM event
-                WHERE account_id=ANY(%(accounts)s) AND revision<=%(revision)s
+                WHERE revision<=%(revision)s
                 ORDER BY logical_id, version DESC
             ), links AS (
                 SELECT logical_id, array_agg(DISTINCT row_id ORDER BY row_id) AS evidence
@@ -203,14 +222,89 @@ def _history(db: DB, accounts: tuple[ID, ...], revision: int) -> list[Event]:
     return sorted(events, key=_order)
 
 
+def _parcel_context(
+    history: list[Event], cut: Cut
+) -> tuple[tuple[transfers.Transfer, ...], tuple[Event, ...]]:
+    # Traverse backwards from receipts to their sources. A broker-only cut
+    # still needs the plan's split/lot and restriction history, never its cash.
+    links = transfers.links(history, cut)
+    origins = set()
+    visible = {e.logical_id for e in history if e.visible_at <= cut.as_of}
+    upstream = defaultdict(set)
+    for link in links:
+        if isinstance(link.commodity, ID) and link.incoming_id in visible:
+            upstream[link.target_id, link.commodity].add(
+                (link.source_id, link.commodity)
+            )
+    pending = [key for key in upstream if key[0] in cut.scope]
+    while pending:
+        for source in upstream[pending.pop()]:
+            if source[0] not in cut.scope and source not in origins:
+                origins.add(source)
+                pending.append(source)
+    return (
+        tuple(
+            t
+            for t in links
+            if t.source_id in cut.scope
+            or (t.source_id, t.commodity) in origins
+            or (t.target_id in cut.scope and t.incoming_id in visible)
+        ),
+        tuple(
+            e
+            for e in history
+            if (e.account_id, e.instrument_id) in origins
+            and e.logical_id in visible
+            and e.data.kind
+            in (
+                "opening_units",
+                "buy",
+                "sell",
+                "drp",
+                "dividend",
+                "distribution",
+                "split",
+                "basis_adjustment",
+                "award",
+                "transfer",
+            )
+        ),
+    )
+
+
 def replay(db: DB, cut: Cut) -> Book:
     events = []
     gaps = []
     pending = []
     flagged = set()
-    for event in _history(db, cut.scope, cut.known_revision):
+    history = _history(db, cut.known_revision)
+    links, origins = _parcel_context(history, cut)
+    paired = {i for t in links for i in (t.outgoing_id, t.incoming_id)}
+    for event in history:
+        if event.account_id not in cut.scope:
+            continue
         if event.visible_at <= cut.as_of:
             events.append(event)
+            if event.data.kind == "transfer" and event.logical_id not in paired:
+                gaps.append(
+                    Gap(
+                        account_id=event.account_id,
+                        logical_id=event.logical_id,
+                        reason="transfer_unmatched",
+                    )
+                )
+            if (
+                event.data.kind == "award"
+                and event.data.details.action == "delivery"
+                and event.data.gross is None
+            ):
+                gaps.append(
+                    Gap(
+                        account_id=event.account_id,
+                        logical_id=event.logical_id,
+                        reason="compensation_value_missing",
+                    )
+                )
             if event.data.kind in OPENINGS or (
                 event.replaced_opening_id and event.replaced_opening_id not in flagged
             ):
@@ -273,7 +367,14 @@ def replay(db: DB, cut: Cut) -> Book:
             gaps.append(
                 Gap(account_id=account, logical_id=row, reason="pending_adjustment")
             )
-    return Book(cut=cut, events=tuple(events), pending=tuple(pending), gaps=tuple(gaps))
+    return Book(
+        cut=cut,
+        events=tuple(events),
+        pending=tuple(pending),
+        gaps=tuple(gaps),
+        transfer_links=links,
+        origins=origins,
+    )
 
 
 def is_stale(db: DB, cut: Cut) -> bool:
@@ -345,6 +446,26 @@ def _template(row: Row, multiplier: Decimal | None, zone: str) -> tuple[Posting,
     ):
         raise ValueError("unsupported separate settlement date")
     match data.kind:
+        case "transfer":
+            if data.quantity is not None:
+                if data.quantity < 0 and not details.parcel_ref:
+                    raise ValueError("outgoing units require parcel evidence")
+                pair("units", "transit", row.instrument_id, data.quantity)
+            else:
+                if row.instrument_id or details.parcel_ref:
+                    raise ValueError("cash transfer cannot reference a security")
+                pair("settled", "transit", data.currency, data.gross)
+        case "award":
+            if details.action == "delivery":
+                pair("units", "compensation", row.instrument_id, data.quantity)
+                if data.gross is not None:
+                    if data.gross <= 0:
+                        raise ValueError("expected positive delivery value")
+                    pair("compensation_value", "memo", data.currency, data.gross)
+            else:
+                if data.gross is not None:
+                    raise ValueError("unexpected award cash; use independent evidence")
+                pair("award_memo", "award_control", row.instrument_id, data.quantity)
         case "opening_units":
             if data.gross is not None or (
                 details.acquired and details.acquired > data.effective_date
@@ -543,6 +664,7 @@ def _complete(history: list[Event], additions: list[Event]) -> list[Event]:
 
     events = history + additions
     linked = reinvestments(events)
+    paired = {leg.id for pair in transfers.pairs(events) for leg in pair}
     positions = defaultdict(Decimal)
     complete = {}
     for event in sorted(events, key=_order):
@@ -562,8 +684,10 @@ def _complete(history: list[Event], additions: list[Event]) -> list[Event]:
             )
             positions[key] = after
         else:
-            if data.quantity is not None:
-                positions[key] += data.quantity
+            if data.kind != "transfer" or event.id in paired:
+                for line in event.postings:
+                    if line.compartment == "units":
+                        positions[key] += line.delta
             continue
         if event.postings and event.postings != lines:
             raise ValueError(f"{data.kind} requires linked correction")
@@ -624,9 +748,17 @@ def _validate_history(events: list[Event]) -> dict[ID, ID]:
         cut = Cut(
             as_of=ordered[-1].visible_at,
             known_revision=max(e.revision for e in ordered),
-            scope=(ordered[0].account_id,),
+            scope=tuple(dict.fromkeys(e.account_id for e in ordered)),
         )
-        validate_lots(Book(cut=cut, events=tuple(ordered), pending=(), gaps=()))
+        validate_lots(
+            Book(
+                cut=cut,
+                events=tuple(ordered),
+                pending=(),
+                gaps=(),
+                transfer_links=transfers.links(ordered, cut),
+            )
+        )
     return _settlements(ordered)
 
 
@@ -768,12 +900,14 @@ def _promote(
                             replaced_opening_id=opening_id,
                         )
                     )
-            history = _history(db, (batch.account_id,), expected_revision)
+            history = _history(db, expected_revision)
             _supersede(history, additions)
             additions = _complete([e for e in history if e.id != opening_id], additions)
             if opening_id is not None:
                 if batch.quarantines:
                     raise OpeningGap("cannot bridge with quarantined history")
+                if any(e.data.kind == "transfer" for e in additions):
+                    raise OpeningGap("transfer cannot independently prove opening")
                 opening = _bridge(history, additions, opening_id)
                 history.remove(opening)
             linked = _validate_history(history + additions)
@@ -816,18 +950,21 @@ def void(db: DB, event_id: ID, reason: str, expected_revision: int) -> int:
         raise ValueError("void reason required")
     with db.transaction(), localcontext(prec=80):
         target = db.execute(
-            "SELECT owner_id,account_id FROM event WHERE id=%s", (event_id,)
+            "SELECT owner_id FROM event WHERE id=%s", (event_id,)
         ).fetchone()
         if not target:
             raise ValueError("unknown event")
-        owner_id, account_id = target
+        (owner_id,) = target
         with next_revision(db, owner_id, expected_revision) as revision:
-            history = _history(db, (account_id,), expected_revision)
+            history = _history(db, expected_revision)
             current = next((e for e in history if e.id == event_id), None)
             if not current:
                 raise ValueError("event no longer current")
             groups = {e.logical_id: e.group for e in history}
             adjacent = defaultdict(set)
+            for out, inc in transfers.pairs(history):
+                adjacent[out.group].add(inc.group)
+                adjacent[inc.group].add(out.group)
             for income, drp in reinvestments(history).items():
                 adjacent[groups[income]].add(drp.group)
                 adjacent[drp.group].add(groups[income])

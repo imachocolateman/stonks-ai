@@ -3,9 +3,11 @@
 from collections import defaultdict
 from datetime import date
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
+from graphlib import TopologicalSorter
 
 from pydantic import BaseModel, ConfigDict
 
+from desk.awards import AwardState, Restriction, tranche_states
 from desk.db import ID
 from desk.imports import Currency, Income
 from desk.journal import Book, Event, reinvestments, resolve_event
@@ -31,6 +33,9 @@ class Lot(_Record):
     basis_aud: Decimal | None
     basis_reason: str | None
     lineage: tuple[ID, ...]
+    award_id: ID | None = None
+    restriction: Restriction | None = None
+    clearance: bool | None = None
 
 
 class Sale(_Record):
@@ -77,6 +82,7 @@ class Inventory(_Record):
     sales: tuple[Sale, ...]
     unresolved: tuple[UnresolvedPool, ...]
     income: tuple[Payment, ...]
+    transit: tuple[Lot, ...] = ()
 
 
 def proportional(total: Decimal, part: Decimal, whole: Decimal) -> Decimal:
@@ -141,9 +147,14 @@ def _income(events: list[Event]) -> tuple[Payment, ...]:
     )
 
 
-def _acquire(event: Event, parent: ID | None) -> Lot:
+def _acquire(event: Event, parent: ID | None, award: AwardState | None) -> Lot:
     data = event.data
-    if data.kind == "opening_units":
+    if award:
+        acquired = data.effective_date
+        consideration = cost = data.gross
+        basis = None
+        missing = "ess_basis_unknown"
+    elif data.kind == "opening_units":
         acquired = data.details.acquired
         consideration = cost = None
         basis = data.details.basis_aud
@@ -168,6 +179,9 @@ def _acquire(event: Event, parent: ID | None) -> Lot:
         basis_aud=basis,
         basis_reason=missing if basis is None else None,
         lineage=(parent, event.logical_id) if parent else (event.logical_id,),
+        award_id=event.logical_id if award else None,
+        restriction=award.restriction if award else None,
+        clearance=award.clearance if award else None,
     )
 
 
@@ -179,6 +193,38 @@ def _take(
     # The last allocation consumes exactly what earlier rounded slices left.
     used = total if units == remaining else proportional(total, units, remaining)
     return used, total - used
+
+
+def _move(event: Event, lot: Lot) -> tuple[Lot, Lot]:
+    units = -event.data.quantity
+    if lot.units is None or units > lot.units:
+        raise ValueError("negative or unresolved transfer allocation")
+    cost, left = _take(lot.native_cost, units, lot.units)
+    basis, aud = _take(lot.basis_aud, units, lot.units)
+    lineage = (*lot.lineage, event.logical_id)
+    retained = lot.model_copy(
+        update={
+            "units": lot.units - units,
+            "native_cost": left,
+            "basis_aud": aud,
+            "lineage": lineage,
+        }
+    )
+    moving = lot.model_copy(
+        update={
+            "id": event.logical_id,
+            "original_units": units,
+            # The originating lot keeps its purchase facts. This is a cost
+            # allocation linked to that lot, not a second consideration/fee.
+            "consideration": None,
+            "fee": None,
+            "units": units,
+            "native_cost": cost,
+            "basis_aud": basis,
+            "lineage": lineage,
+        }
+    )
+    return retained, moving
 
 
 def _dispose(event: Event, lot: Lot | None) -> tuple[Sale, Lot | None]:
@@ -251,7 +297,13 @@ def _require_sequence(previous: Event, event: Event) -> None:
         raise ValueError("ambiguous unit or basis order")
 
 
-ACQUISITIONS = ("opening_units", "buy", "drp")
+def _acquisition(event: Event) -> bool:
+    data = event.data
+    return (
+        data.kind in ("opening_units", "buy", "drp")
+        or (data.kind == "award" and data.details.action == "delivery")
+        or (data.kind == "transfer" and data.quantity is not None and data.quantity > 0)
+    )
 
 
 def _split(
@@ -303,14 +355,55 @@ def _overlaps(prior: Event, event: Event) -> bool:
 
 
 def _parcels(
-    events: list[Event], parents: dict[ID, ID]
-) -> tuple[list[Lot], list[Sale], UnresolvedPool | None]:
-    origins = [e for e in events if e.data.kind in ACQUISITIONS]
-    lots = {}
+    book: Book, parents: dict[ID, ID], income: tuple[Payment, ...]
+) -> Inventory:
+    events = book.events + book.origins
+    awards = {i: state for state in tranche_states(events) for i in state.delivery_ids}
+    receipts = {t.incoming_id: t.outgoing_id for t in book.transfer_links}
+    paired = set(receipts) | set(receipts.values())
+    # Preserve each account's evidenced order. Same-day reciprocal movements
+    # add a dependency across accounts, never a UUID-based acquisition order.
+    positions = defaultdict(list)
+    order = TopologicalSorter()
+    rows = {}
+    for event in events:
+        data = event.data
+        if data.kind == "transfer" and (
+            data.quantity is None or event.logical_id not in paired
+        ):
+            continue
+        if not _acquisition(event) and data.kind not in (
+            "transfer",
+            "sell",
+            "split",
+            "basis_adjustment",
+        ):
+            continue
+        key = event.account_id, event.instrument_id
+        i = event.logical_id
+        order.add(i)
+        if positions[key]:
+            order.add(i, positions[key][-1].logical_id)
+        if i in receipts:
+            order.add(i, receipts[i])
+        rows[i] = (key, len(positions[key]), event)
+        positions[key].append(event)
+    sources = {
+        k: [e for e in group if _acquisition(e)] for k, group in positions.items()
+    }
+    held = defaultdict(dict)
+    pools = {}
+    moving = {}
     sales = []
-    pool = None
     claims = defaultdict(list)
-    for index, event in enumerate(events):
+    for logical_id in order.static_order():
+        key, index, event = rows[logical_id]
+        events, origins, lots, pool = (
+            positions[key],
+            sources[key],
+            held[key],
+            pools.get(key),
+        )
         # Earliest possible time need not increase with visibility (intraday
         # fills can be followed by a whole-day fact). Scan back to a safe cut.
         for i in range(index - 1, -1, -1):
@@ -319,7 +412,7 @@ def _parcels(
                 break
             # Commuting changes do not require an invented source sequence.
             a, b = prior.data, event.data
-            if a.kind in ACQUISITIONS and b.kind in ACQUISITIONS:
+            if _acquisition(prior) and _acquisition(event):
                 continue
             if a.kind == b.kind == "basis_adjustment" and (a.gross >= 0) == (
                 b.gross >= 0
@@ -327,8 +420,19 @@ def _parcels(
                 continue
             _require_sequence(prior, event)
         data = event.data
-        if data.kind in ACQUISITIONS:
-            lots[event.logical_id] = _acquire(event, parents.get(event.logical_id))
+        if event.logical_id in receipts:
+            moved = moving.pop(receipts[event.logical_id])
+            lots[event.logical_id] = moved.model_copy(
+                update={
+                    "id": event.logical_id,
+                    "account_id": event.account_id,
+                    "lineage": (*moved.lineage, event.logical_id),
+                }
+            )
+        elif _acquisition(event):
+            lots[event.logical_id] = _acquire(
+                event, parents.get(event.logical_id), awards.get(event.logical_id)
+            )
         elif data.kind == "split":
             pool = _split(event, lots, pool, origins)
         elif data.kind == "sell" and not data.details.parcel_ref:
@@ -361,14 +465,16 @@ def _parcels(
         else:
             ref = (
                 data.details.parcel_ref
-                if data.kind == "sell"
+                if data.kind in ("sell", "transfer")
                 else data.details.allocation_ref
             )
             origin = resolve_event(origins, event, ref)
             if origin.logical_id not in lots:
                 raise ValueError("allocation before acquisition")
             lot = lots[origin.logical_id]
-            if data.kind == "sell":
+            if data.kind == "transfer":
+                lots[lot.id], moving[event.logical_id] = _move(event, lot)
+            elif data.kind == "sell":
                 sale, lots[lot.id] = _dispose(event, lot)
                 sales.append(sale)
             else:
@@ -381,27 +487,35 @@ def _parcels(
                     raise ValueError("overlapping adjustment requires supersession")
                 coverage.append(period)
                 lots[lot.id] = _adjust(event, lot)
-    return list(lots.values()), sales, pool
+        if pool:
+            pools[key] = pool
+    scope = book.cut.scope
+    transit = {t.outgoing_id for t in book.transfer_links if t.transit}
+    return Inventory(
+        lots=tuple(
+            lot
+            for (account, _), lots in held.items()
+            if account in scope
+            for lot in lots.values()
+        ),
+        sales=tuple(s for s in sales if s.account_id in scope),
+        unresolved=tuple(p for p in pools.values() if p.account_id in scope),
+        income=income,
+        transit=tuple(lot for i, lot in moving.items() if i in transit),
+    )
 
 
 def inventory(book: Book) -> Inventory:
     with localcontext(prec=80, rounding=ROUND_HALF_EVEN):
         income = _income(list(book.events))
         parents = {p.drp_id: p.id for p in income if p.drp_id}
-        positions = defaultdict(list)
-        for event in book.events:
-            if event.data.kind in (*ACQUISITIONS, "sell", "split", "basis_adjustment"):
-                positions[event.account_id, event.instrument_id].append(event)
-        lots, sales, pools = [], [], []
-        for events in positions.values():
-            parcels, disposals, pool = _parcels(events, parents)
-            lots.extend(parcels)
-            sales.extend(disposals)
-            if pool:
-                pools.append(pool)
-        return Inventory(
-            lots=tuple(lots), sales=tuple(sales), unresolved=tuple(pools), income=income
+        parents.update(
+            {
+                drp.logical_id: origin
+                for origin, drp in reinvestments(list(book.origins)).items()
+            }
         )
+        return _parcels(book, parents, income)
 
 
 def validate_lots(book: Book) -> None:
