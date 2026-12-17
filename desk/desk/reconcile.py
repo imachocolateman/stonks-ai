@@ -39,6 +39,7 @@ Reason = Literal[
     "evidence_unavailable",
     "measure_unknown",
     "pending_unknown",
+    "settled_unknown",
     "precision_mismatch",
     "settlement_unknown",
     "settlement_overdue",
@@ -280,7 +281,7 @@ def _validate_citations(db: DB, d: Resolution) -> None:
         not new.independent
         or new.original_digest == old.original_digest
         or new.basis != old.basis
-        or old.instant != d.starts_at.astimezone(UTC)
+        or (old.instant is not None and old.instant != d.starts_at.astimezone(UTC))
     ):
         raise ValueError("independent same-basis evidence required")
     _verify(db, new)
@@ -292,20 +293,31 @@ def _validate_citations(db: DB, d: Resolution) -> None:
             new.status != "control"
             or new.problem()
             or new.key != old.key
-            or new.instant != old.instant
+            or new.instant != d.starts_at.astimezone(UTC)
             or new.revision <= old.revision
-            or new.data.details.basis != old.data.details.basis
-            or bool(new.data.details.cut) != bool(old.data.details.cut)
+            or (
+                old.instant is None
+                and (
+                    new.data.effective_date != old.data.effective_date
+                    or new.zone != old.zone
+                )
+            )
+            or (
+                old.instant is not None
+                and bool(new.data.details.cut) != bool(old.data.details.cut)
+            )
         ):
             raise ValueError("replacement must match the original measurement")
         return
     _verify(db, old)
     zone = ZoneInfo(new.zone)
+    end = d.ends_at.astimezone(zone)
     if (
         old.problem()
         or old.basis == "available"
-        or not new.start <= d.starts_at.astimezone(zone).date()
-        or d.ends_at.astimezone(zone).date() >= new.end
+        or d.starts_at.astimezone(zone).date() < new.start
+        or end.date() > new.end
+        or (end.date() == new.end and end.time() != time.min)
     ):
         raise ValueError("incomplete statement interval")
     key = old.key
@@ -313,7 +325,12 @@ def _validate_citations(db: DB, d: Resolution) -> None:
         raise ValueError("a balance is not intervening movement evidence")
     # The cited row must still be active, and must affect this stream in
     # the reviewed interval. A document date range alone proves nothing.
-    event = next((e for e in replay(db, cut).events if e.logical_id == new.id), None)
+    events = replay(db, cut).events
+    # A full local day covers date-only activity through its end, but not a
+    # timed execution at the first instant of the following statement.
+    if end.date() == new.end and any(e.instant == cut.as_of for e in events):
+        raise ValueError("incomplete statement interval")
+    event = next((e for e in events if e.logical_id == new.id), None)
     if not event or event.visible_at <= old.instant:
         raise ValueError("no active intervening movement")
     if key.dimension == "award":
@@ -337,6 +354,11 @@ def _validate_citations(db: DB, d: Resolution) -> None:
 def resolve_gap(db: DB, decision: Resolution) -> int:
     d = Resolution.model_validate(decision)
     with next_revision(db, d.owner_id, d.expected_revision) as revision:
+        if not db.execute(
+            "SELECT 1 FROM account WHERE owner_id=%s AND id=%s",
+            (d.owner_id, d.account_id),
+        ).fetchone():
+            raise ValueError("invalid resolution scope")
         if d.control_id:
             _validate_citations(db, d)
         db.execute(
@@ -377,7 +399,7 @@ def _balances(book: Book, account: ID) -> dict[_Key, _Balance]:
             if settled is None and due is None:
                 continue
             result[key] = _Balance(
-                trade_date=(settled or Decimal(0)) + (due or Decimal(0)),
+                trade_date=None if settled is None else settled + (due or Decimal(0)),
                 settled=settled,
                 pending=due if due is not None else Decimal(0),
                 has_pending=any(e.data.currency == c for e in pending),
@@ -428,17 +450,34 @@ def _latest(sources: list[_Source], keys: set[_Key], at: datetime):
         groups[s.document_id, s.key.dimension, s.basis, s.instant].append(s)
         keys.add(s.key)
     candidates = defaultdict(list)
+    conflicting_coverage = set()
     for (_, dimension, basis, instant), rows in groups.items():
         for row in rows:
             candidates[row.key, basis].append(row)
         complete = next((s for s in rows if s.data.details.exhaustive), None)
+        if complete and any(s.data.details.exhaustive is False for s in rows):
+            conflicting_coverage.update(s.id for s in rows)
+            continue
         if complete and instant and basis != "available":
             for key in keys - {s.key for s in rows}:
                 if key.dimension == dimension:
                     candidates[key, basis].append(complete)
     for (key, basis), rows in candidates.items():
         latest = max((s.instant for s in rows if s.instant), default=None)
-        current = [s for s in rows if not s.instant or s.instant == latest]
+        # A midnight cut can describe the preceding statement day. Do not
+        # silently supersede an undated cut from that very same day.
+        current = [s for s in rows if s.instant == latest]
+        if latest:
+            latest_days = defaultdict(lambda: date.min)
+            for row in current:
+                latest_days[row.zone] = max(
+                    latest_days[row.zone], row.data.effective_date
+                )
+            current.extend(
+                s
+                for s in rows
+                if not s.instant and s.data.effective_date >= latest_days[s.zone]
+            )
         values = {
             (
                 _observed(s, key),
@@ -449,7 +488,7 @@ def _latest(sources: list[_Source], keys: set[_Key], at: datetime):
             for s in current
         }
         for s in current:
-            yield key, basis, s, len(values) > 1
+            yield key, basis, s, len(values) > 1 or s.id in conflicting_coverage
 
 
 def _observed(s: _Source, key: _Key) -> Decimal:
@@ -475,6 +514,7 @@ def _compare(
     current: _Balance | None,
     bridge: Decision | None,
     unavailable: set[ID],
+    originals: dict[ID, str | None],
 ) -> Check:
     d = source.data.details
     basis = source.basis
@@ -483,6 +523,14 @@ def _compare(
     why = source.problem()
     if source.id in unavailable:
         why = "evidence_unavailable"
+    if not why and any(
+        e.account_id == account
+        and e.data.kind == f"opening_{key.dimension}"
+        and (e.instrument_id or e.data.currency) == key.commodity
+        and any(originals.get(row) == source.original_digest for row in e.evidence)
+        for e in earlier.events
+    ):
+        why = "independence_missing"
     if not why and conflict:
         why = "conflict"
     if not why and source.instant != book.cut.as_of and not bridge:
@@ -515,8 +563,13 @@ def _compare(
         if not prior or not current:
             why = why or "missing_ledger"
         elif expected is None or projected is None:
-            why = why or (
-                "measure_unknown" if key.dimension == "award" else "pending_unknown"
+            why = (
+                why
+                or {
+                    "award": "measure_unknown",
+                    "cash": "settled_unknown",
+                    "units": "pending_unknown",
+                }[key.dimension]
             )
         if earlier is not book:
             for gap in earlier.gaps:
@@ -557,6 +610,22 @@ def _compare(
     )
 
 
+def _pending_zero_proven(checks: list[Check], at: datetime) -> bool:
+    # A pending fill is not evidence of opening cash. Only an independent,
+    # explicit zero together with a matched pending balance proves zero at T.
+    settled = [c for c in checks if c.basis == "settled"]
+    pending = [c for c in checks if c.basis == "pending"]
+    return (
+        bool(settled and pending)
+        and all(c.statement_at == at and not c.implied_zero for c in settled + pending)
+        and all(
+            c.reason == "settled_unknown" and c.actual == 0 and not c.rounding
+            for c in settled
+        )
+        and all(c.reason is None and c.delta == 0 for c in pending)
+    )
+
+
 def _checks(
     db: DB,
     book: Book,
@@ -564,6 +633,7 @@ def _checks(
     sources: list[_Source],
     decisions: tuple[Decision, ...],
     unavailable: set[ID],
+    cash_covered: bool,
 ) -> list[Check]:
     at = book.cut.as_of
     retired = {r.control_id for r in decisions if r.action == "correct"}
@@ -586,16 +656,16 @@ def _checks(
     }
     balances = _balances(book, account)
     keys = set(balances)
-    compared = defaultdict(set)
+    originals = {s.id: s.original_digest for s in sources}
     snapshots = {at: book}
-    checks = []
-    for key, basis, s, conflict in _latest(controls, keys, at):
+
+    def compare(key: _Key, s: _Source, conflict: bool) -> Check:
         instant = s.instant or at
         if instant not in snapshots:
             snapshots[instant] = replay(
                 db, book.cut.model_copy(update={"as_of": instant})
             )
-        check = _compare(
+        return _compare(
             key,
             s,
             conflict,
@@ -604,11 +674,33 @@ def _checks(
             balances.get(key),
             bridges.get(s.id) if key == s.key else None,
             unavailable,
+            originals,
         )
-        checks.append(check)
-        compared[key].add(basis)
-    for key, balance in balances.items():
-        bases = compared[key]
+
+    grouped = defaultdict(list)
+    for key, _, s, conflict in _latest(controls, keys, at):
+        grouped[key].append((s, conflict))
+    checks = []
+    for key in keys:
+        rows = grouped[key]
+        results = [compare(key, s, conflict) for s, conflict in rows]
+        balance = balances.get(key)
+        if (
+            key.dimension == "cash"
+            and balance
+            and balance.has_pending
+            and balance.settled is None
+            and cash_covered
+            and _pending_zero_proven(results, at)
+        ):
+            balances[key] = balance.model_copy(
+                update={"settled": Decimal(0), "trade_date": balance.pending}
+            )
+            results = [compare(key, s, conflict) for s, conflict in rows]
+        checks.extend(results)
+        if not balance:
+            continue
+        bases = {c.basis for c in results}
         if "trade_date" in bases:
             continue
         if "settled" not in bases or (balance.has_pending and "pending" not in bases):
@@ -680,12 +772,13 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
     for account in sorted(cut.scope):
         disposition = dispositions.get(account, "missing_scope")
         rows = [s for s in sources.values() if s.account_id == account]
-        checks = _checks(db, book, account, rows, decisions, unavailable)
-        all_checks.extend(checks)
         journal_gaps = tuple(g for g in book.gaps if g.account_id == account)
         gaps = {g.reason for g in journal_gaps}
         quarantines = tuple(
-            r.id for r in rows if r.status == "quarantine" and r.start <= day
+            r.id
+            for r in rows
+            if r.status == "quarantine"
+            and r.start <= cut.as_of.astimezone(ZoneInfo(r.zone)).date()
         )
         if quarantines:
             gaps.add("quarantine")
@@ -702,6 +795,16 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
         ):
             gaps.add("owner_excluded")
         blocked = bool(gaps & (_BLOCKING | {"quarantine", "evidence_unavailable"}))
+        checks = _checks(
+            db,
+            book,
+            account,
+            rows,
+            decisions,
+            unavailable,
+            cash_covered=not blocked and disposition == "included",
+        )
+        all_checks.extend(checks)
         quantity = _state(checks, "units", blocked)
         cash = _state(checks, "cash", blocked)
         award = _state(checks, "award", blocked)
@@ -715,7 +818,8 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
         if basis_items:
             basis = (
                 "incomplete"
-                if any(p.basis_reason for p in basis_items)
+                if blocked
+                or any(p.basis_reason for p in basis_items)
                 or "pending_adjustment" in gaps
                 else "verified"
             )
@@ -765,7 +869,7 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
                 statuses[key] = s.model_copy(
                     update={
                         "eligible": False,
-                        "reasons": (*s.reasons, "transfer_dependency"),
+                        "reasons": tuple(sorted((*s.reasons, "transfer_dependency"))),
                     }
                 )
                 changed = True
