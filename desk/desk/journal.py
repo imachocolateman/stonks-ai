@@ -18,11 +18,14 @@ from pydantic import BaseModel, ConfigDict
 from desk import evidence
 from desk.db import DB, ID, Cut
 from desk.imports import (
+    Adjustment,
     Batch,
     Currency,
     Exchange,
     Fill,
+    Income,
     Movement,
+    Reinvestment,
     Row,
     Settlement,
     approve,
@@ -70,6 +73,9 @@ class Event(_Record):
     data: Movement
     postings: tuple[Posting, ...]
     evidence: tuple[ID, ...]
+    predecessor: ID | None = None
+    reason: str | None = None
+    amendment_id: ID | None = None
     execution_id: ID | None = None
     replaced_opening_id: ID | None = None
 
@@ -99,7 +105,12 @@ class Gap(_Record):
     account_id: ID
     logical_id: ID
     reason: Literal[
-        "settlement_unknown", "settlement_overdue", "cut_ambiguous", "history_unproven"
+        "settlement_unknown",
+        "settlement_overdue",
+        "cut_ambiguous",
+        "history_unproven",
+        "pending_adjustment",
+        "selection_missing",
     ]
 
 
@@ -163,10 +174,10 @@ def _history(db: DB, accounts: tuple[ID, ...], revision: int) -> list[Event]:
                 FROM evidence_link WHERE revision<=%(revision)s GROUP BY logical_id
             )
             SELECT e.id,e.logical_id,e.account_id,e.batch_id,e.group_ref,e.revision,e.version,
-                   e.instrument_id,e.execution_id,e.movement,d.zone,r.locator,l.evidence,
+                   e.predecessor,e.reason,e.amendment_id,e.instrument_id,e.execution_id,e.movement,d.zone,r.locator,l.evidence,
                    b.replaced_opening_id,p.compartment,p.currency,p.instrument_id AS security,p.delta
             FROM latest e JOIN journal_batch b ON e.batch_id=b.batch_id
-            JOIN source_row r ON r.id=e.logical_id JOIN capture c ON c.id=r.capture_id
+            JOIN source_row r ON r.id=coalesce(e.amendment_id,e.logical_id) JOIN capture c ON c.id=r.capture_id
             JOIN document d ON d.id=c.document_id JOIN links l ON l.logical_id=e.logical_id
             JOIN posting p ON p.event_id=e.id WHERE NOT e.voided ORDER BY e.id,p.line
         """,
@@ -233,7 +244,43 @@ def replay(db: DB, cut: Cut) -> Book:
                     reason="settlement_overdue" if due else "settlement_unknown",
                 )
             )
+    for event in events:
+        if event.data.kind == "sell" and not event.data.details.parcel_ref:
+            gaps.append(
+                Gap(
+                    account_id=event.account_id,
+                    logical_id=event.logical_id,
+                    reason="selection_missing",
+                )
+            )
+    # An approved but unpostable amendment must remain visible at the new
+    # knowledge cut, without committing a revision for a failed promotion.
+    rows = db.execute(
+        """
+        SELECT b.account_id,d.row_id,d.data->>'effective_date',b.zone
+        FROM import_approval a JOIN row_decision d ON d.preview_id=a.preview_id
+        JOIN source_row r ON r.id=d.row_id JOIN capture c ON c.id=r.capture_id
+        JOIN document b ON b.id=c.document_id
+        WHERE b.account_id=ANY(%s) AND a.revision<=%s AND d.status='candidate'
+          AND d.data #>> '{details,kind}' IN ('classification','basis_adjustment')
+          AND NOT EXISTS (SELECT FROM journal_batch j WHERE j.batch_id=a.id AND j.revision<=%s)
+        ORDER BY d.row_id
+    """,
+        (list(cut.scope), cut.known_revision, cut.known_revision),
+    )
+    for account, row, day, zone in rows:
+        if _midnight(date.fromisoformat(day), zone) <= cut.as_of:
+            gaps.append(
+                Gap(account_id=account, logical_id=row, reason="pending_adjustment")
+            )
     return Book(cut=cut, events=tuple(events), pending=tuple(pending), gaps=tuple(gaps))
+
+
+def is_stale(db: DB, cut: Cut) -> bool:
+    """Has this scope's journal or exception set changed at this instant?"""
+    revision = db.execute("SELECT revision FROM owner").fetchone()[0]
+    latest = cut.model_copy(update={"known_revision": revision})
+    return replay(db, cut) != replay(db, latest).model_copy(update={"cut": cut})
 
 
 def _instrument(db: DB, batch: Batch, row: Row, revision: int) -> Decimal | None:
@@ -273,16 +320,24 @@ def _instrument(db: DB, batch: Batch, row: Row, revision: int) -> Decimal | None
     return multiplier
 
 
+def _pair(
+    left: str, right: str, commodity: Commodity, delta: Decimal
+) -> tuple[Posting, Posting]:
+    return (
+        Posting(compartment=left, commodity=commodity, delta=delta),
+        Posting(compartment=right, commodity=commodity, delta=-delta),
+    )
+
+
 def _template(row: Row, multiplier: Decimal | None, zone: str) -> tuple[Posting, ...]:
     data = row.data
     details = data.details
     lines = []
 
     def pair(left: str, right: str, commodity: Commodity, delta: Decimal):
-        lines.append(Posting(compartment=left, commodity=commodity, delta=delta))
-        lines.append(Posting(compartment=right, commodity=commodity, delta=-delta))
+        lines.extend(_pair(left, right, commodity, delta))
 
-    if not isinstance(details, (Exchange, Fill)) and data.fee:
+    if not isinstance(details, (Exchange, Fill, Reinvestment)) and data.fee:
         raise ValueError("unexpected extra fee")
     if not isinstance(details, Fill) and data.settlement_date not in (
         None,
@@ -315,6 +370,32 @@ def _template(row: Row, multiplier: Decimal | None, zone: str) -> tuple[Posting,
             pair("unsettled", "market", data.currency, data.gross)
             if data.fee:
                 pair("unsettled", "expense", data.currency, -data.fee)
+        case "split":
+            if data.quantity is not None:
+                raise ValueError("split needs a ratio, not an additional unit movement")
+            # Complete after ordering, when the pre-split balance is known.
+        case "dividend" | "distribution" | "interest":
+            if (data.kind == "interest" and not details.payment) or (
+                details.payment and details.payment != data.effective_date
+            ):
+                raise ValueError(
+                    "cash income requires matching payment date; accruals unsupported"
+                )
+            if details.entitlement and details.entitlement > data.effective_date:
+                raise ValueError("entitlement after payment")
+            # Direct DRP uses clearing instead of cash; complete after linking.
+        case "drp":
+            if details.direct is None:
+                raise ValueError("DRP requires direct or cash evidence")
+            source = "drp_clearing" if details.direct else "settled"
+            pair("units", "market", row.instrument_id, data.quantity)
+            pair(source, "market", data.currency, data.gross)
+            if data.fee:
+                pair(source, "expense", data.currency, -data.fee)
+        case "basis_adjustment" | "classification":
+            if data.quantity is not None or not details.period.end:
+                raise ValueError("expected a noncash adjustment with finite coverage")
+            pair(data.kind, "memo", data.currency, data.gross)
         case "settlement":
             pair("settled", "unsettled", data.currency, data.gross)
         case "fx":
@@ -366,33 +447,128 @@ def _settlements(events: list[Event]) -> dict[ID, ID]:
     return linked
 
 
-def _check_units(events: list[Event]) -> None:
-    positions = defaultdict(Decimal)
-    intervals = defaultdict(list)
+def resolve_event(events: list[Event], source: Event, ref: str) -> Event:
+    matches = [
+        event
+        for event in events
+        if event.account_id == source.account_id
+        and event.instrument_id == source.instrument_id
+        and ref in (event.data.external_id, str(event.logical_id))
+    ]
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous scoped event reference")
+    return matches[0]
+
+
+def reinvestments(events: list[Event]) -> dict[ID, Event]:
+    distributions = [e for e in events if e.data.kind in ("dividend", "distribution")]
+    linked = {}
     for event in events:
-        if event.data.quantity is None:
+        data = event.data
+        if data.kind != "drp":
             continue
+        income = resolve_event(distributions, event, data.details.distribution_ref)
+        if (
+            income.logical_id in linked
+            or income.visible_at > event.visible_at
+            or income.data.currency != data.currency
+            or -data.gross + data.fee > income.data.gross - income.data.details.withheld
+        ):
+            raise ValueError("duplicate or inconsistent DRP")
+        linked[income.logical_id] = event
+    return linked
+
+
+def _income_lines(event: Event, drp: Event | None) -> tuple[Posting, ...]:
+    data = event.data
+    direct = drp and drp.data.details.direct
+    target = "drp_clearing" if direct else "settled"
+    lines = _pair(target, "income", data.currency, data.gross)
+    lines += _pair(target, "withholding", data.currency, -data.details.withheld)
+    if direct:
+        residual = data.gross - data.details.withheld + drp.data.gross - drp.data.fee
+        if residual:
+            lines += _pair("settled", target, data.currency, residual)
+    return lines
+
+
+def _supersede(history: list[Event], additions: list[Event]) -> None:
+    replaced = set()
+    groups = {}
+    for i, event in enumerate(additions):
+        details = event.data.details
+        if not isinstance(details, Adjustment) or not details.supersedes:
+            continue
+        old = resolve_event(
+            [e for e in history if e.data.kind == details.kind],
+            event,
+            details.supersedes,
+        )
+        if (
+            old.id in replaced
+            or old.group != groups.setdefault(event.group, old.group)
+            or old.data.details.period != details.period
+            or old.data.details.allocation_ref != details.allocation_ref
+            or old.data.currency != event.data.currency
+        ):
+            raise ValueError("inconsistent replacement group or scope")
+        replaced.add(old.id)
+        additions[i] = event.model_copy(
+            update={
+                "logical_id": old.logical_id,
+                "version": old.version + 1,
+                "predecessor": old.id,
+                "reason": details.authority,
+                "amendment_id": event.logical_id,
+                "evidence": (*old.evidence, event.logical_id),
+            }
+        )
+    if not replaced:
+        return
+    prior_groups = set(groups.values())
+    if len(prior_groups) != len(groups):
+        raise ValueError("fragmented replacement group")
+    if any(e.group in prior_groups and e.id not in replaced for e in history):
+        raise ValueError("incomplete replacement group")
+    if any(
+        e.group in groups and not isinstance(e.data.details, Adjustment)
+        for e in additions
+    ):
+        raise ValueError("noncash replacement group required")
+    history[:] = [event for event in history if event.id not in replaced]
+
+
+def _complete(history: list[Event], additions: list[Event]) -> list[Event]:
+    from desk.lots import proportional
+
+    events = history + additions
+    linked = reinvestments(events)
+    positions = defaultdict(Decimal)
+    complete = {}
+    for event in sorted(events, key=_order):
+        data = event.data
         key = event.account_id, event.instrument_id
-        # Overlapping possible times cannot be broken by file order or UUID.
-        positive = event.data.quantity > 0
-        for previous in reversed(intervals[key, not positive]):
-            if previous.visible_at < event.earliest or (
-                previous.visible_at == event.earliest and not previous.instant
-            ):
-                break
-            a, b = previous.data.details.sequence, event.data.details.sequence
-            if (
-                previous.zone != event.zone
-                or previous.data.effective_date != event.data.effective_date
-                or a is None
-                or b is None
-                or a >= b
-            ):
-                raise ValueError("ambiguous unit order")
-        intervals[key, positive].append(event)
-        positions[key] += event.data.quantity
-        if positions[key] < 0:
-            raise ValueError("negative unit history")
+        if isinstance(data.details, Income):
+            lines = _income_lines(event, linked.get(event.logical_id))
+        elif data.kind == "split":
+            before = positions[key]
+            after = proportional(
+                before, data.details.numerator, data.details.denominator
+            )
+            if before <= 0 or after <= 0 or before == after:
+                raise ValueError("invalid split balance")
+            lines = _pair(
+                "units", "transformation", event.instrument_id, after - before
+            )
+            positions[key] = after
+        else:
+            if data.quantity is not None:
+                positions[key] += data.quantity
+            continue
+        if event.postings and event.postings != lines:
+            raise ValueError(f"{data.kind} requires linked correction")
+        complete[event.id] = event.model_copy(update={"postings": lines})
+    return [complete.get(e.id, e) for e in additions]
 
 
 def _seed(event: Event) -> tuple[str, Commodity, Decimal]:
@@ -440,9 +616,17 @@ def _check_openings(events: list[Event]) -> None:
 
 
 def _validate_history(events: list[Event]) -> dict[ID, ID]:
+    from desk.lots import validate_lots
+
     ordered = sorted(events, key=_order)
     _check_openings(ordered)
-    _check_units(ordered)
+    if ordered:
+        cut = Cut(
+            as_of=ordered[-1].visible_at,
+            known_revision=max(e.revision for e in ordered),
+            scope=(ordered[0].account_id,),
+        )
+        validate_lots(Book(cut=cut, events=tuple(ordered), pending=(), gaps=()))
     return _settlements(ordered)
 
 
@@ -487,7 +671,8 @@ def _tombstone(db: DB, ids: list[ID], reason: str, revision: int) -> None:
 def _insert(db: DB, owner_id: ID, event: Event, execution_id: ID | None) -> None:
     db.execute(
         """INSERT INTO event (id,owner_id,account_id,batch_id,group_ref,logical_id,revision,
-        instrument_id,movement,execution_id,line_count) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        instrument_id,movement,execution_id,line_count,version,predecessor,reason,amendment_id)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (
             event.id,
             owner_id,
@@ -500,6 +685,10 @@ def _insert(db: DB, owner_id: ID, event: Event, execution_id: ID | None) -> None
             Jsonb(event.data.model_dump(mode="json")),
             execution_id,
             len(event.postings),
+            event.version,
+            event.predecessor,
+            event.reason,
+            event.amendment_id,
         ),
     )
     with db.cursor() as cursor:
@@ -580,6 +769,8 @@ def _promote(
                         )
                     )
             history = _history(db, (batch.account_id,), expected_revision)
+            _supersede(history, additions)
+            additions = _complete([e for e in history if e.id != opening_id], additions)
             if opening_id is not None:
                 if batch.quarantines:
                     raise OpeningGap("cannot bridge with quarantined history")
@@ -637,6 +828,9 @@ def void(db: DB, event_id: ID, reason: str, expected_revision: int) -> int:
                 raise ValueError("event no longer current")
             groups = {e.logical_id: e.group for e in history}
             adjacent = defaultdict(set)
+            for income, drp in reinvestments(history).items():
+                adjacent[groups[income]].add(drp.group)
+                adjacent[drp.group].add(groups[income])
             for event in history:
                 if event.execution_id:
                     other = groups[event.execution_id]
