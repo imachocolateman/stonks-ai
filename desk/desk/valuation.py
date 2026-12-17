@@ -31,6 +31,7 @@ from desk.transfers import match
 ZERO = Decimal(0)
 ONE = Decimal(1)
 FUNDS = ("etf", "fund")
+RESTRICTION_ORDER = ("cleared", "unknown", "restricted")
 
 
 class _Record(BaseModel):
@@ -293,7 +294,7 @@ def _policies(
         for instrument_id in {i for rules in by_scope for i in rules}:
             restrictions[account, instrument_id] = max(
                 (rules.get(instrument_id, "unknown") for rules in by_scope),
-                key=("cleared", "unknown", "restricted").index,
+                key=RESTRICTION_ORDER.index,
             )
     return report.mandate, caps, restrictions
 
@@ -464,9 +465,10 @@ def _spendable(
     available = [c for c in rows if c.basis == "available"]
     if settled is None or not available or any(c.reason for c in available):
         return None, None, "availability_unknown"
-    note, reason = marks.select("netting", currency, account)
-    if not note:
+    observation, reason = marks._find("netting", currency, account, None)
+    if observation is None:
         return None, None, reason
+    note = observation.mark
     # T7 can bridge ledger balances but cannot project a provider's availability.
     cited = next((c for c in available if c.control_id == note.control_id), None)
     if (
@@ -476,6 +478,7 @@ def _spendable(
         or cited.statement_at != book.cut.as_of
     ):
         return None, None, "netting_unconfirmed"
+    marks._use(observation)
     # A pending sale cannot fund a pending buy. Net only within each fill.
     cap = settled - note.remaining_settled_reserves
     for event in book.events:
@@ -637,8 +640,8 @@ def _value(db: DB, result: Reconciliation) -> Valuation:
                 award_id = origins.pop()
             sleeve = "employee" if all(p.award_id for p in members) else "unknown"
             statuses = {p.restriction or "unknown" for p in members}
-            if restriction != "restricted":
-                restriction = statuses.pop() if len(statuses) == 1 else "unknown"
+            lot_status = statuses.pop() if len(statuses) == 1 else "unknown"
+            restriction = max(restriction, lot_status, key=RESTRICTION_ORDER.index)
             clearances = {p.clearance for p in members}
             if len(clearances) == 1:
                 clearance = clearances.pop()

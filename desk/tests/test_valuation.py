@@ -619,8 +619,12 @@ def test_cash_requires_all_deductions_and_current_control(db, ledger):
     nav = value(db, x.result())
     assert nav.free_cash_aud is None and nav.cash[0].shortfall is None
     assert nav.cash[0].availability_reason == "netting_unconfirmed"
-    x.marks(Netting(**fields))
-    assert value(db, x.result()).free_cash_aud == 100
+    assert not nav.observations
+    confirmed = Netting(**fields)
+    x.marks(confirmed)
+    nav = value(db, x.result())
+    assert nav.free_cash_aud == 100
+    assert [o.mark for o in nav.observations] == [confirmed]
     # An available balance without a verified underlying cash pocket is not wealth.
     x.admit(x.a, control("30", currency="USD", basis="available"), basis="available")
     nav = value(db, x.result())
@@ -804,6 +808,7 @@ def test_utc_benchmark_and_stricter_local_holding_policy(
     [
         (None, "cleared", "unknown"),
         ("cleared", None, "unknown"),
+        ("cleared", "unknown", "unknown"),
         ("cleared", "cleared", "cleared"),
         ("cleared", "restricted", "restricted"),
     ],
@@ -814,14 +819,34 @@ def test_clearance_requires_every_coverage_day(
     x = ledger
     at = T.replace(hour=20)
     zone = "Australia/Sydney"
-    x.admit(x.a, row("opening_units", "AU", "1"), zone=zone)
-    x.admit(x.a, control("1", "AU", cut=at, day=21), zone=zone)
+    award = {"plan": "p", "grant": "g", "tranche": "t"}
+    x.admit(
+        x.a,
+        row("opening_units", "AU", "1", day=1),
+        row("award", "AU", "1", day=2, action="allocation", **award),
+        row("award", "AU", "1", "8", day=3, action="delivery", **award),
+        row(
+            "award", "AU", "1", day=4, action="release", restriction="cleared", **award
+        ),
+        zone=zone,
+    )
+    x.admit(
+        x.a,
+        control("2", "AU", cut=at, day=21),
+        control(
+            "0", "AU", cut=at, day=21, tranche="t", component="outstanding_undelivered"
+        ),
+        zone=zone,
+    )
     for day, status in ((T.date(), utc_status), (T.date() + DAY, local_status)):
         if status:
             set_policy(db, x, day, 3, (("AU", status),))
     x.marks(x.price("AU", "10"))
     nav = value(db, x.result(at=at))
-    assert nav.positions[0].restriction == expected
+    assert {p.sleeve: p.restriction for p in nav.positions} == {
+        "unknown": expected,
+        "employee": expected,
+    }
 
 
 def test_missing_utc_policy_does_not_use_local_election(db, ledger):
