@@ -396,14 +396,22 @@ def _rates(marks: _Observations, book: Book) -> tuple[EventFX, ...]:
 
 
 def _staggered(result: reconcile.Reconciliation) -> bool:
-    # T7 also reports no_verified_assets for a wholly unbridged account,
-    # and history_unproven for opening seeds (checked separately by score).
+    # History and basis gaps are assessed separately by score. A wholly
+    # unbridged account can also lack controls for newly opened commodities.
     absent = set()
     for status in result.statuses:
-        reasons = set(status.reasons) - {"history_unproven", "no_verified_assets"}
+        reasons = set(status.reasons) - {
+            "history_unproven",
+            "no_verified_assets",
+            "selection_missing",
+            "pending_adjustment",
+        }
         if status.eligible and not reasons:
             continue
-        if reasons == {"bridge_missing"}:
+        if "bridge_missing" in reasons and reasons <= {
+            "bridge_missing",
+            "missing_control",
+        }:
             absent.add(status.account_id)
         elif reasons != {"transfer_dependency"}:
             return False

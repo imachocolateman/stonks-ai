@@ -445,7 +445,7 @@ def _same_basis(
         return False
     if [f for f in sample.flows if f.event_id == flow.event_id] != [flow]:
         return False
-    eligible = [o.mark for o in sample.observations if _valid(o, at, sample, mandate)]
+    eligible = [o for o in sample.observations if _valid(o, at, sample, mandate)]
     amount = flow.amount
     currency = flow.commodity
     if not isinstance(currency, str):
@@ -458,22 +458,25 @@ def _same_basis(
             ),
             None,
         )
-        price = next(
+        # Cumulative flow citations can put an earlier price first after a full exit.
+        latest = max(
             (
-                m
-                for m in eligible
-                if isinstance(m, Price) and m.instrument_id == currency
+                o
+                for o in eligible
+                if isinstance(o.mark, Price) and o.mark.instrument_id == currency
             ),
-            None,
+            key=lambda o: (o.mark.effective_at, o.revision),
+            default=None,
         )
-        if not price or not instrument:
+        if not latest or not instrument:
             return False
-        amount *= price.price * instrument.multiplier
-        currency = price.currency
+        amount *= latest.mark.price * instrument.multiplier
+        currency = latest.mark.currency
     if currency == "AUD":
         return amount == flow.aud
     return any(
-        isinstance(m, FX) and amount * m.aud_per_unit == flow.aud for m in eligible
+        isinstance(o.mark, FX) and amount * o.mark.aud_per_unit == flow.aud
+        for o in eligible
     )
 
 
@@ -582,6 +585,11 @@ def _active(
         return Performance(reasons=("active_opening_missing",))
     payments = {p.id: p for p in parcels.income}
     events = {e.logical_id: e for e in book.events}
+    opening_drps = {
+        p.drp_id
+        for p in parcels.income
+        if p.drp_id and events[p.id].visible_at <= points[0].cut.as_of
+    }
     flows = []
     for e in book.events:
         d = e.data
@@ -617,6 +625,8 @@ def _active(
                 return Performance(reasons=("sleeve_transfer_unproven",))
             continue
         if d.kind == "drp":
+            if e.logical_id in opening_drps:
+                return Performance(reasons=("drp_dates_differ",))
             continue
         if e.logical_id in payments:
             payment = payments[e.logical_id]

@@ -1169,16 +1169,22 @@ def test_active_xirr_nets_timed_fills_on_utc_boundary_date(zone, buy):
     assert active.xirr is not None and abs(active.xirr - D(".1")) < D("1e-10")
 
 
-@pytest.mark.parametrize(
-    "case", ["quiet", "deposit", "transfer", "difference", "common"]
-)
-def test_consolidated_staggered_statement_cadence(db, ledger, case):
-    x = ledger
-    other = uuid4()
-    second = x.account.model_copy(
-        update={"id": other, "private_key": uuid4(), "masked_label": "B"}
+@pytest.fixture
+def other_account(ledger):
+    second = ledger.account.model_copy(
+        update={"id": uuid4(), "private_key": uuid4(), "masked_label": "B"}
     )
-    x.update(START - DAY, END + DAY, accounts=(x.account, second))
+    ledger.update(START - DAY, END + DAY, accounts=(ledger.account, second))
+    return second.id
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["quiet", "deposit", "transfer", "difference", "common", "new_currency", "partial"],
+)
+def test_consolidated_staggered_statement_cadence(db, ledger, other_account, case):
+    x = ledger
+    other = other_account
     mid = START + 31 * DAY
     x.admit(row("opening_cash", START, "100"))
     x.admit(row("opening_cash", START, "100"), account=other)
@@ -1205,13 +1211,34 @@ def test_consolidated_staggered_statement_cadence(db, ledger, case):
     annual = [control(START, "100"), control(END, b)]
     if case == "common":
         annual.insert(1, control(mid, b))
+    elif case in ("new_currency", "partial"):
+        x.admit(
+            row(
+                "fx",
+                START + 10 * DAY,
+                "-20",
+                fee="0",
+                received_currency="USD",
+                received="10",
+                rate="2",
+                fee_included=True,
+            ),
+            account=other,
+        )
+        annual = [
+            control(START, "100"),
+            control(END, "80"),
+            control(END, "10") | {"currency": "USD"},
+        ]
+        if case == "partial":
+            annual.append(control(mid, "10") | {"currency": "USD"})
+        x.marks(FX(**citation(END), currency="USD", aud_per_unit="2"))
     x.review(x.admit(*annual, account=other), account=other)
     current = report(db, x.cut(scope=(ACCOUNT, other)))
     r = current.scorecard
-    if case == "difference":
-        assert "difference" in {
-            c.reason for c in current.points[1].reconciliation.checks
-        }
+    if case in ("difference", "partial"):
+        expected = "difference" if case == "difference" else "bridge_missing"
+        assert expected in {c.reason for c in current.points[1].reconciliation.checks}
         assert r.change is r.xirr is r.income.pre_tax is None
         return
     assert r.change == r.xirr == r.income.pre_tax == 0
@@ -1279,3 +1306,142 @@ def test_report_preserves_only_continuous_benchmark_roles(db, ledger, change):
             assert metric.benchmark_reason == "benchmark_mandate_discontinuous"
         else:
             assert metric.relative_twr == 0 and metric.benchmark_reason is None
+
+
+def usd_price(at, amount, **changes):
+    return price(at, EQUITY.id, amount).model_copy(
+        update={"currency": "USD", **changes}
+    )
+
+
+@pytest.mark.parametrize("seller_monthly", [True, False])
+def test_staggered_sale_without_parcel_selection(
+    db, ledger, other_account, seller_monthly
+):
+    x = ledger
+    mid = START + 31 * DAY
+    sale = START + 10 * DAY
+    seller, quiet = (
+        (ACCOUNT, other_account) if seller_monthly else (other_account, ACCOUNT)
+    )
+    x.admit(row("opening_cash", START, "100"), account=quiet)
+    x.admit(
+        row("opening_cash", START, "100", currency="USD"),
+        row("opening_units", START, units="2", basis_aud="20"),
+        row(
+            "sell",
+            sale,
+            "10",
+            units="-1",
+            currency="USD",
+            price="10",
+            fee="0",
+            ref="sale",
+        ),
+        row("settlement", sale + DAY, "10", currency="USD", execution_ref="sale"),
+        account=seller,
+    )
+    quiet_controls = [control(START, "100"), control(END, "100")]
+    if not seller_monthly:
+        quiet_controls.append(control(mid, "100"))
+    x.review(x.admit(*quiet_controls, account=quiet), account=quiet)
+    controls = []
+    for at in (START, mid, END) if seller_monthly else (START, END):
+        controls.append(control(at, None, "2" if at == START else "1"))
+        controls.append(
+            control(at, "100" if at == START else "110") | {"currency": "USD"}
+        )
+        x.marks(usd_price(at, 10), FX(**citation(at), currency="USD", aud_per_unit="1"))
+    x.review(x.admit(*controls, account=seller), account=seller)
+    current = report(db, x.cut(scope=(ACCOUNT, other_account)))
+    assert any(
+        "selection_missing" in s.reasons
+        for s in current.valuation.reconciliation.statuses
+    )
+    r = current.scorecard
+    assert r.change == r.twr == r.xirr == r.drawdown == 0
+    assert r.income.pre_tax is None and r.income.reasons == ("basis_unknown",)
+    assert len(current.points) == 2
+
+
+def test_active_drp_reinvests_dividend_already_paid_at_opening(db, ledger):
+    x = ledger
+    x.admit(
+        row("opening_units", START - DAY, units="10"),
+        row("dividend", START, "10", ref="dist", currency="USD", withheld="0"),
+        row(
+            "drp",
+            START + 2 * DAY,
+            "-10",
+            units="1",
+            currency="USD",
+            distribution_ref="dist",
+            fee="0",
+            direct=False,
+        ),
+    )
+    x.review(
+        x.admit(
+            control(START, None, "10"),
+            control(START, "10") | {"currency": "USD"},
+            control(END, None, "11"),
+            control(END, "0") | {"currency": "USD"},
+        )
+    )
+    for at in (START, END):
+        x.marks(
+            usd_price(at, 10),
+            FX(**citation(at), currency="USD", aud_per_unit="1"),
+            Sleeve(
+                **citation(at),
+                account_id=ACCOUNT,
+                instrument_id=EQUITY.id,
+                sleeve="active",
+            ),
+        )
+    r = report(db, x.cut()).scorecard
+    assert r.change == r.twr == 0
+    assert r.income.reasons == ("drp_dates_differ",)
+    assert r.active.reasons == ("drp_dates_differ",)
+    assert r.active.change is r.active.twr is r.active.xirr is None
+
+
+def test_consecutive_in_kind_outflows_use_latest_price_on_exit(
+    db, ledger, other_account
+):
+    x = ledger
+    first = END - 2 * DAY
+    x.admit(
+        row("opening_cash", START, "100"),
+        row("opening_units", START, units="2", ref="lot"),
+    )
+    for at, ref in ((first, "one"), (END, "two")):
+        x.admit(
+            row(
+                "transfer",
+                at,
+                units="-1",
+                reference=ref,
+                counterparty_ref=str(other_account),
+                parcel_ref="lot",
+            )
+        )
+        x.admit(
+            row(
+                "transfer", at, units="1", reference=ref, counterparty_ref=str(ACCOUNT)
+            ),
+            account=other_account,
+        )
+    controls = []
+    for at, units in ((START, "2"), (first, "1"), (END, "0")):
+        controls.extend((control(at, "100"), control(at, None, units)))
+        x.marks(FX(**citation(at), currency="USD", aud_per_unit="1"))
+    x.review(x.admit(*controls))
+    x.marks(
+        usd_price(START, 10), usd_price(first, 10, valid_until=END), usd_price(END, 21)
+    )
+    current = report(db, x.cut())
+    assert not current.valuation.positions
+    assert [f.aud for f in current.valuation.flows] == [-10, -21]
+    r = current.scorecard
+    assert r.change == 11 and r.twr == D(".1") and r.drawdown == 0
