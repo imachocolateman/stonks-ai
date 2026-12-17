@@ -279,7 +279,7 @@ def _retired_controls(decisions: tuple[Decision, ...]) -> set[ID]:
 def _active_sources(
     sources: dict[ID, _Source], decisions: tuple[Decision, ...], at: datetime
 ) -> tuple[dict[ID, list[_Source]], set[_Statement]]:
-    # Scope dates and comparisons must see exactly the same control rows.
+    # Scope dates and checks must see the same controls and quarantines.
     retired = _retired_controls(decisions)
     corrected = set()
     active = defaultdict(list)
@@ -297,6 +297,11 @@ def _active_sources(
                 > at.astimezone(ZoneInfo(source.zone)).date()
             ):
                 continue
+        elif (
+            source.status == "quarantine"
+            and source.start > at.astimezone(ZoneInfo(source.zone)).date()
+        ):
+            continue
         active[source.account_id].append(source)
     return active, corrected
 
@@ -497,18 +502,20 @@ def _latest(sources: list[_Source], keys: set[_Key], corrected: set[_Statement])
     candidates = defaultdict(list)
     conflicting_coverage = set()
     for statement, rows in groups.items():
-        _, dimension, basis, _ = statement
+        document, dimension, basis, _ = statement
+        undated = (document, dimension, basis, None)
         for row in rows:
             candidates[row.key, basis].append(row)
         coverage = {s.data.details.exhaustive for s in rows}
         if True in coverage and False in coverage:
             conflicting_coverage.update(s.id for s in rows)
-        # An edited statement no longer proves omissions: a corrected row
-        # must not reappear as an implied zero. Otherwise cite the first line
-        # only when the entire group supports the same comparison rule.
+        # An undated row could belong to any cut in this statement, even
+        # after correction. Neither it nor an edited group proves omissions.
         if (
             coverage == {True}
             and statement not in corrected
+            and undated not in corrected
+            and undated not in groups
             and basis != "available"
             and len({(s.data.effective_date, s.comparison_rule) for s in rows}) == 1
             and not any(s.problem() for s in rows)
@@ -783,7 +790,20 @@ def _state(checks: list[Check], dimension: Dimension, blocked: bool) -> State:
 def _coverage_days(book: Book, account: ID, rows: list[_Source]) -> set[date]:
     at = book.cut.as_of
     days = set()
-    for zone in {s.zone for s in rows}:
+    # Replay, not the documents corroborating it, determines event zones.
+    # Date-only events straddling T still matter even though not yet booked.
+    ambiguous = {
+        g.logical_id
+        for g in book.gaps
+        if g.account_id == account and g.reason == "cut_ambiguous"
+    }
+    zones = {e.zone for e in book.events if e.account_id == account}
+    zones.update(
+        s.zone
+        for s in rows
+        if s.status in ("control", "quarantine") or s.id in ambiguous
+    )
+    for zone in zones:
         local = at.astimezone(ZoneInfo(zone))
         if local.time() != time.min:
             days.add(local.date())
@@ -900,12 +920,7 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
         disposition = ownership.pop() if len(ownership) == 1 else "missing_scope"
         journal_gaps = tuple(g for g in book.gaps if g.account_id == account)
         gaps = {g.reason for g in journal_gaps}
-        quarantines = tuple(
-            r.id
-            for r in rows
-            if r.status == "quarantine"
-            and r.start <= cut.as_of.astimezone(ZoneInfo(r.zone)).date()
-        )
+        quarantines = tuple(r.id for r in rows if r.status == "quarantine")
         if quarantines:
             gaps.add("quarantine")
         basis_items = [

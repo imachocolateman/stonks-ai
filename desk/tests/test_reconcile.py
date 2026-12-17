@@ -1232,6 +1232,90 @@ def test_exhaustive_unit_omissions_need_one_rule_in_document_order(
         assert omitted.reason == "missing_control" and omitted.actual is None
 
 
+def narrow_coverage_to_july(db, ledger, prior):
+    snapshot = scope_at(db, ledger.owner, date(2024, 7, 31), prior.known_revision)
+    account = next(a for a in snapshot.accounts if a.id == ledger.ids["A"])
+    coverage = Interval(start=date(2024, 6, 1), end=date(2024, 8, 1))
+    onboard(
+        db,
+        MandateDraft(
+            owner_id=ledger.owner,
+            expected_revision=prior.known_revision,
+            effective=snapshot.effective,
+            mandate=snapshot.mandate,
+            restrictions=(),
+            accounts=(account.model_copy(update={"coverage": coverage}),),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "ledger", [Interval(start=date(2024, 6, 1), end=date(2024, 9, 1))], indirect=True
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "future_quarantine",
+        "future_candidate",
+        "void",
+        "corroboration",
+        "ambiguous",
+        "quarantine",
+    ],
+)
+def test_coverage_zones_follow_replay_at_new_york_close(db, ledger, case):
+    from desk.journal import void
+
+    at = "2024-08-01T04:00:00Z"
+    zone = "Australia/Sydney"
+    ledger.admit(
+        "A", DEPOSIT, control("100", cut=at) | {"effective_date": "2024-07-31"}
+    )
+    if case in ("quarantine", "future_quarantine"):
+        start = date(2024, 8, 1 if case == "quarantine" else 2)
+        held = ledger.admit(
+            "A",
+            {"kind": "unsupported", "effective_date": start.isoformat()},
+            zone=zone,
+            period=Interval(start=start, end=date(2024, 9, 1)),
+            stage="approve",
+        )
+        assert held.quarantines
+        post(db, held, held.revision)
+    elif case == "corroboration":
+        assert ledger.admit("A", DEPOSIT, zone=zone).corroborations
+    else:
+        day = {
+            "void": "2024-06-21",
+            "future_candidate": "2024-08-05",
+            "ambiguous": "2024-08-01",
+        }[case]
+        ledger.admit(
+            "A", DEPOSIT | {"external_id": "other", "effective_date": day}, zone=zone
+        )
+        if case == "void":
+            prior = ledger.cut(instant=at)
+            void(
+                db,
+                replay(db, prior).events[-1].id,
+                "reviewed void",
+                prior.known_revision,
+            )
+    narrow_coverage_to_july(db, ledger, ledger.cut(instant=at))
+    result = reconcile(db, ledger.cut(instant=at))
+    (status,) = result.statuses
+    if case in ("ambiguous", "quarantine"):
+        assert status.ownership == "missing_scope" and not result.verified_accounts
+        assert (
+            "cut_ambiguous" if case == "ambiguous" else "quarantine"
+        ) in status.reasons
+    else:
+        assert status.ownership == "included" and result.verified_accounts == (
+            ledger.ids["A"],
+        )
+        assert not status.quarantines
+
+
 @pytest.mark.parametrize(
     "ledger", [Interval(start=date(2024, 6, 1), end=date(2024, 9, 1))], indirect=True
 )
@@ -1250,20 +1334,7 @@ def test_corrected_midnight_uses_only_active_statement_days_and_zones(db, ledger
         zone="Australia/Sydney",
     )
     prior = ledger.cut(instant=at)
-    snapshot = scope_at(db, ledger.owner, date(2024, 7, 31), prior.known_revision)
-    account = next(a for a in snapshot.accounts if a.id == ledger.ids["A"])
-    coverage = Interval(start=date(2024, 6, 1), end=date(2024, 8, 1))
-    onboard(
-        db,
-        MandateDraft(
-            owner_id=ledger.owner,
-            expected_revision=prior.known_revision,
-            effective=snapshot.effective,
-            mandate=snapshot.mandate,
-            restrictions=(),
-            accounts=(account.model_copy(update={"coverage": coverage}),),
-        ),
-    )
+    narrow_coverage_to_july(db, ledger, prior)
     new = ledger.admit("A", control("100", cut=at) | {"effective_date": "2024-07-31"})
     before = ledger.cut(instant=at)
     assert reconcile(db, before).statuses[0].ownership == "missing_scope"
@@ -1285,12 +1356,29 @@ def test_corrected_midnight_uses_only_active_statement_days_and_zones(db, ledger
     assert reconcile(db, prior).verified_accounts
 
 
-def test_corrected_exhaustive_row_was_not_an_omission(db, ledger):
+def test_unknown_cut_in_same_document_prevents_exhaustive_omission(db, ledger):
+    ledger.admit("A", {"kind": "opening_cash", "currency": "AUD", "gross": "0"})
+    statement = ledger.admit(
+        "A",
+        DEPOSIT,
+        control("100", exhaustive=True),
+        control("100", exhaustive=True, cut=None)
+        | {"currency": "AUD", "effective_date": "2024-06-29"},
+    )
+    result = reconcile(db, ledger.cut())
+    (aud,) = [c for c in result.checks if c.commodity == "AUD"]
+    assert not aud.implied_zero and aud.reason == "cut_unknown"
+    assert str(aud.actual) == "100" and aud.control_id == statement.controls[1].id
+    assert not result.verified_accounts
+
+
+@pytest.mark.parametrize("cut", [T, None])
+def test_corrected_exhaustive_row_was_not_an_omission(db, ledger, cut):
     ledger.admit("A", DEPOSIT, DEPOSIT | {"external_id": "other", "currency": "AUD"})
     old = ledger.admit(
         "A",
         control("100", exhaustive=True),
-        control("101", exhaustive=True) | {"currency": "AUD"},
+        control("101", exhaustive=True, cut=cut) | {"currency": "AUD"},
     )
     new = ledger.admit("A", control("100") | {"currency": "AUD"})
     resolve_gap(
