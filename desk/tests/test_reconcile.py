@@ -21,6 +21,7 @@ from desk.scope import (
     MandateDraft,
     Ownership,
     onboard,
+    scope_at,
 )
 
 T = "2024-07-01T04:00:00Z"
@@ -72,9 +73,11 @@ def control(amount, dimension="cash", basis="trade_date", cut=T, **extra):
 
 
 @pytest.fixture
-def ledger(db, tmp_path, monkeypatch):
+def ledger(db, tmp_path, monkeypatch, request):
     monkeypatch.setenv("DESK_EVIDENCE_ROOT", str(tmp_path / "blobs"))
-    period = Interval(start=date(2024, 6, 1), end=date(2024, 8, 1))
+    period = getattr(
+        request, "param", Interval(start=date(2024, 6, 1), end=date(2024, 8, 1))
+    )
     ids = {name: uuid4() for name in "ABC"}
     accounts = tuple(
         Account(
@@ -157,7 +160,7 @@ def ledger(db, tmp_path, monkeypatch):
             basis=basis,
             zone=zone,
             issued=period.end,
-            observed=datetime(2024, 8, 2, tzinfo=UTC),
+            observed=datetime.combine(period.end, datetime.min.time(), UTC),
             rights="synthetic",
             retain_until=None,
             parser_version="canonical/1",
@@ -682,6 +685,53 @@ def test_unmatched_and_dependent_transfer_do_not_verify(db, ledger):
     assert reconcile(db, ledger.cut("BA")).statuses == result.statuses
 
 
+@pytest.mark.parametrize("loss", ["tombstone", "corrupt"])
+def test_transferred_parcel_requires_out_of_scope_origin_evidence(
+    db, ledger, tmp_path, loss
+):
+    origin = ledger.admit(
+        "A",
+        OPEN
+        | {
+            "external_id": "lot",
+            "details_json": '{"basis_aud":"80","acquired":"2024-06-01"}',
+        },
+    )
+
+    def leg(other, units, **details):
+        return OPEN | {
+            "kind": "transfer",
+            "external_id": "move",
+            "quantity": units,
+            "effective_date": "2024-06-22",
+            "details_json": json.dumps(
+                {
+                    "counterparty_ref": str(ledger.ids[other]),
+                    "reference": "move",
+                    **details,
+                }
+            ),
+        }
+
+    ledger.admit("A", leg("B", "-2", parcel_ref="lot"))
+    ledger.admit("B", leg("A", "2"), control("2", "units"))
+    ledger.admit("C", DEPOSIT, control("100"))
+    cut = ledger.cut("B")
+    (before,) = reconcile(db, cut).statuses
+    assert before.eligible and before.basis == "verified"
+    if loss == "tombstone":
+        db.execute(
+            "UPDATE blob SET unavailable_at=clock_timestamp() WHERE digest=%s",
+            (origin.original_digest,),
+        )
+    else:
+        (tmp_path / "blobs" / origin.digest).write_bytes(b"changed")
+    (after,) = reconcile(db, cut).statuses
+    assert not after.eligible and after.basis == "incomplete"
+    assert "evidence_unavailable" in after.reasons
+    assert reconcile(db, ledger.cut("BC")).verified_accounts == (ledger.ids["C"],)
+
+
 def test_settlement_moves_compartments_but_not_net_cash(db, ledger):
     ledger.admit("A", DEPOSIT, BUY, SETTLE)
     after = "2024-07-03T04:00:00Z"
@@ -750,16 +800,29 @@ def test_mixed_exhaustiveness_blocks_omitted_zero(db, ledger):
 
 
 @pytest.mark.parametrize(
-    ("invalid", "reason"),
+    "other", [control("100"), control("100", basis="settled", exhaustive=True)]
+)
+def test_every_row_must_attest_valid_exhaustive_coverage(db, ledger, other):
+    ledger.admit("A", {"kind": "opening_cash", "currency": "AUD", "gross": "0"})
+    ledger.admit("A", DEPOSIT, other, control("100", exhaustive=True))
+    result = reconcile(db, ledger.cut())
+    omitted = next(c for c in result.checks if c.commodity == "AUD")
+    assert omitted.reason == "missing_control" and not omitted.implied_zero
+    assert omitted.actual is None and not result.verified_accounts
+
+
+@pytest.mark.parametrize(
+    ("invalid", "document_basis", "reason"),
     [
-        (control("90", cut=None), "cut_unknown"),
-        (control("90", basis="settled"), "basis_mismatch"),
+        (control("90", cut=None), "trade_date", "cut_unknown"),
+        (control("90", basis="settled"), "trade_date", "basis_mismatch"),
+        (control("90"), "settled", "basis_mismatch"),
     ],
 )
 def test_invalid_control_can_be_corrected_at_original_measurement(
-    db, ledger, invalid, reason
+    db, ledger, invalid, document_basis, reason
 ):
-    old = ledger.admit("A", DEPOSIT, invalid)
+    old = ledger.admit("A", DEPOSIT, invalid, basis=document_basis)
     before = ledger.cut()
     assert reconcile(db, before).checks[0].reason == reason
     new = ledger.admit("A", control("100"))
@@ -780,6 +843,55 @@ def test_invalid_control_can_be_corrected_at_original_measurement(
     assert result.verified_accounts and len(result.checks) == 1
     assert result.checks[0].control_id == args["evidence_id"]
     assert reconcile(db, before).checks[0].reason == reason
+
+
+@pytest.mark.parametrize("detail_basis", ["settled", "trade_date"])
+def test_correction_rejects_unstated_basis(db, ledger, detail_basis):
+    old = ledger.admit("A", control("100", basis=detail_basis))
+    new = ledger.admit("A", control("0", basis="pending"), basis="pending")
+    with pytest.raises(ValueError, match="basis"):
+        resolve_gap(
+            db,
+            decision(
+                ledger,
+                "correct",
+                control_id=old.controls[0].id,
+                evidence_id=new.controls[0].id,
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "ledger", [Interval(start=date(2024, 11, 1), end=date(2024, 11, 5))], indirect=True
+)
+def test_ambiguous_day_end_correction_requires_explicit_local_midnight(db, ledger):
+    zone = "America/Havana"  # Midnight repeats on 3 November.
+    day = {"effective_date": "2024-11-02"}
+    old = ledger.admit(
+        "A", control("100", cut=None, reference="local_day_end") | day, zone=zone
+    )
+    midnight = "2024-11-03T00:00:00-05:00"
+    assert reconcile(db, ledger.cut(instant=midnight)).checks[0].reason == "cut_unknown"
+
+    def correct(at):
+        new = ledger.admit("A", control("100", cut=at) | day, zone=zone)
+        instant = datetime.fromisoformat(at)
+        return decision(
+            ledger,
+            "correct",
+            control_id=old.controls[0].id,
+            evidence_id=new.controls[0].id,
+            starts_at=instant,
+            ends_at=instant,
+        )
+
+    intraday = correct("2024-11-02T00:01:00-04:00")
+    with pytest.raises(ValueError, match="measurement"):
+        resolve_gap(db, intraday)
+    corrected = correct(midnight)
+    resolve_gap(db, corrected)
+    (check,) = reconcile(db, ledger.cut(instant=midnight)).checks
+    assert check.control_id == corrected.evidence_id
 
 
 def test_unknown_control_does_not_poison_later_statement_days(db, ledger):
@@ -927,6 +1039,66 @@ def test_explicit_zero_opening_supports_trade_date_with_independent_close(db, le
     assert result.verified_accounts and result.statuses[0].history == "incomplete"
 
 
+@pytest.mark.parametrize(
+    ("at", "execution"),
+    [
+        ("2024-05-31T23:00:00Z", "08:30:00"),
+        ("2024-05-31T14:00:00Z", "00:00:00"),
+    ],
+)
+def test_first_sydney_day_uses_local_mandate_and_coverage(db, ledger, at, execution):
+    zone = "Australia/Sydney"
+    day = {"effective_date": "2024-06-01"}
+    ledger.admit(
+        "A",
+        BUY
+        | day
+        | {
+            "details_json": json.dumps(
+                {"price": "40", "executed_at": f"2024-06-01T{execution}+10:00"}
+            )
+        },
+        control("2", "units", cut=at) | day,
+        zone=zone,
+    )
+    for basis, amount in [("settled", "0"), ("pending", "-81")]:
+        ledger.admit(
+            "A", control(amount, basis=basis, cut=at) | day, basis=basis, zone=zone
+        )
+    result = reconcile(db, ledger.cut(instant=at))
+    assert result.statuses[0].ownership == "included" and result.verified_accounts
+
+
+def test_new_york_last_day_closes_at_exclusive_midnight(db, ledger):
+    ledger.admit(
+        "A",
+        DEPOSIT,
+        control("100", cut=None, reference="local_day_end")
+        | {"effective_date": "2024-07-31"},
+    )
+    closing = reconcile(db, ledger.cut(instant="2024-08-01T04:00:00Z"))
+    assert closing.statuses[0].ownership == "included" and closing.verified_accounts
+    after = reconcile(db, ledger.cut(instant="2024-08-01T04:00:00.000001Z"))
+    assert (
+        after.statuses[0].ownership == "missing_scope" and not after.verified_accounts
+    )
+
+
+def test_zones_must_agree_on_account_coverage(db, ledger):
+    at = "2024-07-31T23:00:00Z"
+    ledger.admit("A", DEPOSIT, zone="Australia/Sydney")
+    ledger.admit("A", control("100", cut=at) | {"effective_date": "2024-07-31"})
+    ledger.admit(
+        "B", DEPOSIT, control("100", cut=at) | {"effective_date": "2024-07-31"}
+    )
+    result = reconcile(db, ledger.cut("AB", at))
+    assert result.verified_accounts == (ledger.ids["B"],)
+    assert (
+        next(s for s in result.statuses if s.account_id == ledger.ids["A"]).ownership
+        != "included"
+    )
+
+
 def test_pending_pair_requires_account_coverage_at_cut(db, ledger):
     at = "2024-08-01T04:00:00Z"
     ledger.admit("A", OPEN, SELL | {"settlement_date": "2024-08-02"})
@@ -936,10 +1108,26 @@ def test_pending_pair_requires_account_coverage_at_cut(db, ledger):
             control(amount, basis=basis, cut=at) | {"effective_date": "2024-07-31"},
             basis=basis,
         )
+    prior = ledger.cut(instant=at)
+    snapshot = scope_at(db, ledger.owner, date(2024, 7, 31), prior.known_revision)
+    account = next(a for a in snapshot.accounts if a.id == ledger.ids["A"])
+    onboard(
+        db,
+        MandateDraft(
+            owner_id=ledger.owner,
+            expected_revision=prior.known_revision,
+            effective=snapshot.effective,
+            mandate=snapshot.mandate,
+            restrictions=(),
+            accounts=(account.model_copy(update={"coverage": None}),),
+        ),
+    )
     result = reconcile(db, ledger.cut(instant=at))
-    assert result.statuses[0].ownership == "missing_scope"
+    assert result.statuses[0].ownership == "missing_coverage"
     settled = next(c for c in result.checks if c.basis == "settled")
     assert settled.reason == "settled_unknown" and settled.projected is None
+    covered = reconcile(db, prior)
+    assert next(c for c in covered.checks if c.basis == "settled").projected == 0
 
 
 @pytest.mark.parametrize(

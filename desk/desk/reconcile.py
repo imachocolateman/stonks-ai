@@ -9,6 +9,7 @@ import json
 from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, localcontext
+from functools import cache
 from typing import Literal, Self
 from zoneinfo import ZoneInfo
 
@@ -212,7 +213,7 @@ class _Source(_Record):
         return None
 
 
-def _sources(db: DB, cut: Cut) -> dict[ID, _Source]:
+def _sources(db: DB, cut: Cut, origin_rows: tuple[ID, ...] = ()) -> dict[ID, _Source]:
     with db.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
             """
@@ -223,10 +224,11 @@ def _sources(db: DB, cut: Cut) -> dict[ID, _Source]:
             JOIN row_decision d ON d.preview_id=a.preview_id
             JOIN source_row r ON r.id=d.row_id JOIN capture c ON c.id=r.capture_id
             JOIN document b ON b.id=c.document_id
-            WHERE b.account_id=ANY(%s) AND j.revision<=%s AND d.status<>'header'
+            WHERE (b.account_id=ANY(%s) OR r.id=ANY(%s))
+                AND j.revision<=%s AND d.status<>'header'
             ORDER BY j.revision,r.id
         """,
-            (list(cut.scope), cut.known_revision),
+            (list(cut.scope), list(origin_rows), cut.known_revision),
         )
         # T3 checks distinct original locators. A previously admitted ledger
         # CSV cannot become independent evidence by re-labelling it an original.
@@ -264,6 +266,21 @@ def _verify(db: DB, source: _Source) -> None:
         evidence.verify(db, source.original_digest)
 
 
+def _same_measurement(old: _Source, new: _Source) -> bool:
+    if old.instant is not None:
+        return old.instant == new.instant and bool(old.data.details.cut) == bool(
+            new.data.details.cut
+        )
+    day = old.data.effective_date
+    if new.data.effective_date != day or new.zone != old.zone:
+        return False
+    if old.data.details.reference != "local_day_end":
+        return True
+    # A repeated midnight needs an explicit offset, not just a same-day cut.
+    local = new.instant.astimezone(ZoneInfo(old.zone))
+    return local.date() == day + timedelta(days=1) and local.time() == time.min
+
+
 def _validate_citations(db: DB, d: Resolution) -> None:
     cut = Cut(
         as_of=d.ends_at, known_revision=d.expected_revision, scope=(d.account_id,)
@@ -277,10 +294,14 @@ def _validate_citations(db: DB, d: Resolution) -> None:
         or new.status not in ("candidate", "control")
     ):
         raise ValueError("posted control and evidence required")
+    bases = {old.basis}
+    if d.action == "correct":
+        # Either the document or the row may have misstated the basis.
+        bases.add(old.data.details.basis)
     if (
         not new.independent
         or new.original_digest == old.original_digest
-        or new.basis != old.basis
+        or new.basis not in bases
         or (old.instant is not None and old.instant != d.starts_at.astimezone(UTC))
     ):
         raise ValueError("independent same-basis evidence required")
@@ -295,17 +316,7 @@ def _validate_citations(db: DB, d: Resolution) -> None:
             or new.key != old.key
             or new.instant != d.starts_at.astimezone(UTC)
             or new.revision <= old.revision
-            or (
-                old.instant is None
-                and (
-                    new.data.effective_date != old.data.effective_date
-                    or new.zone != old.zone
-                )
-            )
-            or (
-                old.instant is not None
-                and bool(new.data.details.cut) != bool(old.data.details.cut)
-            )
+            or not _same_measurement(old, new)
         ):
             raise ValueError("replacement must match the original measurement")
         return
@@ -454,14 +465,17 @@ def _latest(sources: list[_Source], keys: set[_Key], at: datetime):
     for (_, dimension, basis, instant), rows in groups.items():
         for row in rows:
             candidates[row.key, basis].append(row)
-        complete = next((s for s in rows if s.data.details.exhaustive), None)
-        if complete and any(s.data.details.exhaustive is False for s in rows):
+        coverage = {s.data.details.exhaustive for s in rows}
+        if True in coverage and False in coverage:
             conflicting_coverage.update(s.id for s in rows)
-            continue
-        if complete and instant and basis != "available":
+        if (
+            coverage == {True}
+            and basis != "available"
+            and not any(s.problem() for s in rows)
+        ):
             for key in keys - {s.key for s in rows}:
                 if key.dimension == dimension:
-                    candidates[key, basis].append(complete)
+                    candidates[key, basis].append(rows[0])
     for (key, basis), rows in candidates.items():
         latest = max((s.instant for s in rows if s.instant), default=None)
         # A midnight cut can describe the preceding statement day. Do not
@@ -735,6 +749,36 @@ def _state(checks: list[Check], dimension: Dimension, blocked: bool) -> State:
     return "incomplete" if blocked or any(c.reason for c in relevant) else "verified"
 
 
+def _coverage_days(book: Book, account: ID, rows: list[_Source]) -> set[date]:
+    at = book.cut.as_of
+    days = set()
+    for zone in {s.zone for s in rows}:
+        local = at.astimezone(ZoneInfo(zone))
+        if local.time() != time.min:
+            days.add(local.date())
+            continue
+        # Midnight can close yesterday's statement or measure today's opening.
+        # A timed execution exactly at T also needs today's coverage.
+        measured = {
+            s.data.effective_date
+            for s in rows
+            if s.zone == zone
+            and s.status == "control"
+            and s.instant == at
+            and s.problem() is None
+        }
+        if any(
+            e.account_id == account and e.zone == zone and e.instant == at
+            for e in book.events
+        ):
+            measured.add(local.date())
+        days.update(
+            measured
+            or {(at - timedelta(microseconds=1)).astimezone(ZoneInfo(zone)).date()}
+        )
+    return days or {at.date()}
+
+
 def reconcile(db: DB, cut: Cut) -> Reconciliation:
     with localcontext(prec=80):
         return _reconcile(db, Cut.model_validate(cut))
@@ -746,14 +790,18 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
         owner[1] if owner else 0
     ):
         raise ValueError("invalid scope or knowledge revision")
-    day = cut.as_of.date()
-    scope = scope_at(db, owner[0], day, cut.known_revision) if owner else None
-    dispositions = {a.id: a.disposition(day) for a in scope.accounts} if scope else {}
+
+    @cache
+    def dispositions(day: date) -> dict[ID, str]:
+        scope = scope_at(db, owner[0], day, cut.known_revision) if owner else None
+        return {a.id: a.disposition(day) for a in scope.accounts} if scope else {}
+
     book = replay(db, cut)
     parcels = inventory(book)
     decisions = _decisions(db, cut)
-    sources = _sources(db, cut)
-    unavailable = set()
+    origin_rows = tuple(row for e in book.origins for row in e.evidence)
+    sources = _sources(db, cut, origin_rows)
+    unavailable = set(origin_rows) - sources.keys()
     digest_ok: dict[str, bool] = {}
     for source in sources.values():
         for digest in (source.digest, source.original_digest):
@@ -767,11 +815,18 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
                     digest_ok[digest] = False
             if not digest_ok[digest]:
                 unavailable.add(source.id)
+    unavailable_origins = {
+        e.logical_id for e in book.origins if unavailable.intersection(e.evidence)
+    }
     statuses = {}
     all_checks = []
     for account in sorted(cut.scope):
-        disposition = dispositions.get(account, "missing_scope")
         rows = [s for s in sources.values() if s.account_id == account]
+        ownership = {
+            dispositions(day).get(account, "missing_scope")
+            for day in _coverage_days(book, account, rows)
+        }
+        disposition = ownership.pop() if len(ownership) == 1 else "missing_scope"
         journal_gaps = tuple(g for g in book.gaps if g.account_id == account)
         gaps = {g.reason for g in journal_gaps}
         quarantines = tuple(
@@ -782,10 +837,15 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
         )
         if quarantines:
             gaps.add("quarantine")
+        basis_items = [
+            p
+            for p in (*parcels.lots, *parcels.sales, *parcels.transit)
+            if p.account_id == account
+        ]
         if any(
             e.account_id == account and unavailable.intersection(e.evidence)
             for e in book.events
-        ):
+        ) or any(unavailable_origins.intersection(p.lineage) for p in basis_items):
             gaps.add("evidence_unavailable")
         if any(
             r.account_id == account
@@ -809,11 +869,6 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
         cash = _state(checks, "cash", blocked)
         award = _state(checks, "award", blocked)
         available = [c for c in checks if c.basis == "available"]
-        basis_items = [
-            p
-            for p in (*parcels.lots, *parcels.sales, *parcels.transit)
-            if p.account_id == account
-        ]
         basis = "unavailable"
         if basis_items:
             basis = (
