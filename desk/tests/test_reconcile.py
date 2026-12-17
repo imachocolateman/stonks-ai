@@ -3,7 +3,7 @@ import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -11,6 +11,7 @@ import pytest
 from desk.db import Cut
 from desk.imports import HEADER, ImportScope, approve, preview
 from desk.journal import post, replace_opening, replay
+from desk.lots import inventory
 from desk.reconcile import Resolution, reconcile, resolve_gap
 from desk.scope import (
     Account,
@@ -97,15 +98,18 @@ def ledger(db, tmp_path, monkeypatch, request):
         )
         for name, key in ids.items()
     )
-    security = Instrument(
-        id=uuid4(),
-        issuer_id=uuid4(),
-        security_class="ordinary",
-        kind="equity",
-        quote_currency="USD",
-        quote_unit="share",
-        multiplier="1",
-    )
+    securities = {
+        symbol: Instrument(
+            id=uuid4(),
+            issuer_id=uuid4(),
+            security_class="ordinary",
+            kind="equity",
+            quote_currency="USD",
+            quote_unit="share",
+            multiplier="1",
+        )
+        for symbol in ("SYN", "BETA", "GAMMA")
+    }
     owner = uuid4()
     onboard(
         db,
@@ -115,7 +119,7 @@ def ledger(db, tmp_path, monkeypatch, request):
             effective=period,
             accounts=accounts,
             restrictions=(),
-            instruments=(security,),
+            instruments=tuple(securities.values()),
             mandate=Mandate(
                 residency="unknown",
                 income_definition="unknown",
@@ -124,15 +128,16 @@ def ledger(db, tmp_path, monkeypatch, request):
                 monthly_target_aud=None,
                 monthly_ceiling_aud=None,
             ),
-            aliases=(
+            aliases=tuple(
                 AliasAssignment(
                     id=uuid4(),
                     namespace="ticker",
                     venue="XNYS",
-                    value="SYN",
+                    value=symbol,
                     instrument_id=security.id,
                     effective=period,
-                ),
+                )
+                for symbol, security in securities.items()
             ),
         ),
     )
@@ -200,7 +205,9 @@ def ledger(db, tmp_path, monkeypatch, request):
             known_revision=db.execute("SELECT revision FROM owner").fetchone()[0],
         )
 
-    return SimpleNamespace(admit=admit, cut=cut, ids=ids, owner=owner)
+    return SimpleNamespace(
+        admit=admit, cut=cut, ids=ids, owner=owner, securities=securities
+    )
 
 
 @pytest.fixture
@@ -491,14 +498,14 @@ def test_missing_settlement_blocks_matching_trade_controls(db, ledger, due, reas
     assert not result.verified_accounts and reason in result.statuses[0].reasons
 
 
-def award(action, day, amount):
+def award(action, day, amount, tranche="a", **details):
     return OPEN | {
         "kind": "award",
-        "external_id": action,
+        "external_id": f"{action}-{tranche}",
         "effective_date": f"2024-06-{day:02d}",
         "quantity": amount,
         "details_json": json.dumps(
-            {"plan": "p", "grant": "g", "tranche": "a", "action": action}
+            {"plan": "p", "grant": "g", "tranche": tranche, "action": action, **details}
         ),
     }
 
@@ -685,6 +692,18 @@ def test_unmatched_and_dependent_transfer_do_not_verify(db, ledger):
     assert reconcile(db, ledger.cut("BA")).statuses == result.statuses
 
 
+def transfer(ledger, other, amount, *, cash=False, day=22, **details):
+    fields = {"gross": amount} if cash else OPEN | {"quantity": amount}
+    return fields | {
+        "kind": "transfer",
+        "external_id": "move",
+        "effective_date": f"2024-06-{day:02d}",
+        "details_json": json.dumps(
+            {"counterparty_ref": str(ledger.ids[other]), "reference": "move", **details}
+        ),
+    }
+
+
 @pytest.mark.parametrize("loss", ["tombstone", "corrupt"])
 def test_transferred_parcel_requires_out_of_scope_origin_evidence(
     db, ledger, tmp_path, loss
@@ -698,23 +717,8 @@ def test_transferred_parcel_requires_out_of_scope_origin_evidence(
         },
     )
 
-    def leg(other, units, **details):
-        return OPEN | {
-            "kind": "transfer",
-            "external_id": "move",
-            "quantity": units,
-            "effective_date": "2024-06-22",
-            "details_json": json.dumps(
-                {
-                    "counterparty_ref": str(ledger.ids[other]),
-                    "reference": "move",
-                    **details,
-                }
-            ),
-        }
-
-    ledger.admit("A", leg("B", "-2", parcel_ref="lot"))
-    ledger.admit("B", leg("A", "2"), control("2", "units"))
+    ledger.admit("A", transfer(ledger, "B", "-2", parcel_ref="lot"))
+    ledger.admit("B", transfer(ledger, "A", "2"), control("2", "units"))
     ledger.admit("C", DEPOSIT, control("100"))
     cut = ledger.cut("B")
     (before,) = reconcile(db, cut).statuses
@@ -1182,3 +1186,269 @@ def test_pending_only_cash_does_not_imply_settled_zero(db, ledger, case):
     assert unproven.reason and unproven.expected is unproven.projected is None
     if case == "nonzero":
         assert unproven.actual == Decimal("0.01") and unproven.delta is None
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("variant", ["rounding", "precision", "cut", "uniform"])
+def test_exhaustive_unit_omissions_need_one_rule_in_document_order(
+    db, ledger, monkeypatch, reverse, variant
+):
+    ledger.admit(
+        "A",
+        OPEN,
+        OPEN | {"instrument_ref": "XNYS:BETA"},
+        OPEN | {"instrument_ref": "XNYS:GAMMA", "quantity": "0.004"},
+    )
+    rule = {"exhaustive": True, "rounding": "half_even"}
+    other = (
+        rule
+        | {
+            "rounding": {"rounding": None},
+            "precision": {"precision": 3},
+            "cut": {"cut": None, "reference": "local_day_end"},
+            "uniform": {},
+        }[variant]
+    )
+    rows = [
+        control("2", "units", **rule),
+        control("2", "units", **other) | {"instrument_ref": "XNYS:BETA"},
+    ]
+    if reverse:
+        rows.reverse()
+    # Force the random-ID sort to disagree with the document's line order.
+    ids = iter(UUID(int=i) for i in (3, 2, 1))
+    monkeypatch.setattr("desk.imports.uuid4", lambda: next(ids))
+    statement = ledger.admit("A", *rows)
+    result = reconcile(db, ledger.cut())
+    omitted = next(
+        c for c in result.checks if c.commodity == ledger.securities["GAMMA"].id
+    )
+    if variant == "uniform":
+        assert result.verified_accounts and omitted.implied_zero
+        assert omitted.control_id == statement.controls[0].id
+        assert omitted.delta == Decimal("-0.004")
+    else:
+        assert not result.verified_accounts and not omitted.implied_zero
+        assert omitted.reason == "missing_control" and omitted.actual is None
+
+
+@pytest.mark.parametrize(
+    "ledger", [Interval(start=date(2024, 6, 1), end=date(2024, 9, 1))], indirect=True
+)
+@pytest.mark.parametrize("zone", ["America/New_York", "Australia/Sydney"])
+def test_corrected_midnight_uses_only_active_statement_days_and_zones(db, ledger, zone):
+    at = "2024-08-01T04:00:00Z"
+    ledger.admit("A", DEPOSIT)
+    old = ledger.admit(
+        "A", control("100", cut=at) | {"effective_date": "2024-08-01"}, zone=zone
+    )
+    # A later statement is already known, but is not active at this cut.
+    ledger.admit(
+        "A",
+        control("100", cut="2024-08-02T00:00:00+10:00")
+        | {"effective_date": "2024-08-01"},
+        zone="Australia/Sydney",
+    )
+    prior = ledger.cut(instant=at)
+    snapshot = scope_at(db, ledger.owner, date(2024, 7, 31), prior.known_revision)
+    account = next(a for a in snapshot.accounts if a.id == ledger.ids["A"])
+    coverage = Interval(start=date(2024, 6, 1), end=date(2024, 8, 1))
+    onboard(
+        db,
+        MandateDraft(
+            owner_id=ledger.owner,
+            expected_revision=prior.known_revision,
+            effective=snapshot.effective,
+            mandate=snapshot.mandate,
+            restrictions=(),
+            accounts=(account.model_copy(update={"coverage": coverage}),),
+        ),
+    )
+    new = ledger.admit("A", control("100", cut=at) | {"effective_date": "2024-07-31"})
+    before = ledger.cut(instant=at)
+    assert reconcile(db, before).statuses[0].ownership == "missing_scope"
+    resolve_gap(
+        db,
+        decision(
+            ledger,
+            "correct",
+            control_id=old.controls[0].id,
+            evidence_id=new.controls[0].id,
+            starts_at=before.as_of,
+            ends_at=before.as_of,
+        ),
+    )
+    result = reconcile(db, ledger.cut(instant=at))
+    assert result.verified_accounts and result.statuses[0].ownership == "included"
+    assert [c.control_id for c in result.checks] == [new.controls[0].id]
+    assert not reconcile(db, before).verified_accounts
+    assert reconcile(db, prior).verified_accounts
+
+
+def test_corrected_exhaustive_row_was_not_an_omission(db, ledger):
+    ledger.admit("A", DEPOSIT, DEPOSIT | {"external_id": "other", "currency": "AUD"})
+    old = ledger.admit(
+        "A",
+        control("100", exhaustive=True),
+        control("101", exhaustive=True) | {"currency": "AUD"},
+    )
+    new = ledger.admit("A", control("100") | {"currency": "AUD"})
+    resolve_gap(
+        db,
+        decision(
+            ledger,
+            "correct",
+            control_id=old.controls[1].id,
+            evidence_id=new.controls[0].id,
+        ),
+    )
+    result = reconcile(db, ledger.cut())
+    assert result.verified_accounts and len(result.checks) == 2
+    assert not any(c.implied_zero for c in result.checks)
+
+
+@pytest.mark.parametrize(
+    ("units", "reason"), [(None, "missing_control"), ("10", "difference"), ("2", None)]
+)
+def test_aggregate_basis_needs_verified_units_but_keeps_proven_cost(
+    db, ledger, units, reason
+):
+    ledger.admit(
+        "A",
+        OPEN | {"details_json": '{"basis_aud":"80","acquired":"2024-06-01"}'},
+        DEPOSIT,
+    )
+    ledger.admit("A", control("100" if reason else "99"))
+    if units:
+        ledger.admit("A", control(units, "units"))
+    cut = ledger.cut()
+    result = reconcile(db, cut)
+    (status,) = result.statuses
+    assert next(c.reason for c in result.checks if c.dimension == "units") == reason
+    assert status.cash == ("verified" if reason else "incomplete")
+    assert status.quantity == status.basis == ("incomplete" if reason else "verified")
+    (lot,) = inventory(replay(db, cut)).lots
+    assert lot.basis_aud == Decimal(80) and lot.basis_reason is None
+
+
+@pytest.mark.parametrize(
+    "action", ["allocation", "release", "clearance", "other_tranche"]
+)
+def test_transferred_award_depends_on_its_own_tranche_evidence(
+    db, ledger, tmp_path, action
+):
+    origins = {
+        "allocation": ledger.admit(
+            "A", award("allocation", 10, "2", restriction="restricted")
+        ),
+        "other_tranche": ledger.admit("A", award("allocation", 10, "3", tranche="b")),
+    }
+    ledger.admit("A", award("delivery", 13, "2"))
+    ledger.admit("A", transfer(ledger, "B", "-2", parcel_ref="delivery-a"))
+    ledger.admit("B", transfer(ledger, "A", "2"), control("2", "units"))
+    ledger.admit("C", DEPOSIT, control("100"))
+    before_release = ledger.cut("B")
+    origins["release"] = ledger.admit(
+        "A", award("release", 24, "2", restriction="cleared")
+    )
+    origins["clearance"] = ledger.admit("A", award("clearance", 25, "2"))
+    cut = ledger.cut("B")
+    (lot,) = inventory(replay(db, cut)).lots
+    assert lot.restriction == "cleared" and lot.clearance
+    (intact,) = reconcile(db, cut).statuses
+    assert (
+        intact.eligible
+        and intact.quantity == "verified"
+        and intact.basis == "incomplete"
+    )
+    lost = origins[action]
+    if action == "release":
+        db.execute(
+            "UPDATE blob SET unavailable_at=clock_timestamp() WHERE digest=%s",
+            (lost.original_digest,),
+        )
+    else:
+        (tmp_path / "blobs" / lost.digest).write_bytes(b"corrupt")
+    (status,) = reconcile(db, cut).statuses
+    if action == "other_tranche":
+        assert status.eligible and "evidence_unavailable" not in status.reasons
+    else:
+        assert not status.eligible and "evidence_unavailable" in status.reasons
+        assert reconcile(db, ledger.cut("BC")).verified_accounts == (ledger.ids["C"],)
+    if action in ("release", "clearance"):
+        assert reconcile(db, before_release).verified_accounts
+
+
+@pytest.mark.parametrize("cash", [True, False])
+@pytest.mark.parametrize("endpoint", ["A", "B"])
+def test_boundary_transfer_rechecks_both_legs_only_for_dependent_scope(
+    db, ledger, tmp_path, cash, endpoint
+):
+    seed = (
+        DEPOSIT
+        if cash
+        else OPEN
+        | {
+            "external_id": "seed",
+            "details_json": '{"basis_aud":"80","acquired":"2024-06-01"}',
+        }
+    )
+    ledger.admit("A", seed)
+    outbound = transfer(
+        ledger, "B", "-1", cash=cash, **({} if cash else {"parcel_ref": "seed"})
+    )
+    inbound = transfer(ledger, "A", "1", cash=cash, day=24)
+    sent = ledger.admit("A", outbound)
+    received = ledger.admit("B", inbound)
+    dimension = "cash" if cash else "units"
+    ledger.admit("A", control("99" if cash else "1", dimension))
+    ledger.admit("B", control("1", dimension))
+    ledger.admit("C", DEPOSIT, control("100"))
+    cut = ledger.cut(endpoint + "C")
+    intact = reconcile(db, cut)
+    assert set(intact.verified_accounts) == set(cut.scope)
+    assert len(intact.checks) == 2 and {c.account_id for c in intact.checks} == set(
+        cut.scope
+    )
+    for batch in (sent, received):
+        path = tmp_path / "blobs" / batch.original_digest
+        original = path.read_bytes()
+        path.write_bytes(b"changed")
+        lost = reconcile(db, cut)
+        assert lost.verified_accounts == (ledger.ids["C"],)
+        (affected,) = [s for s in lost.statuses if s.account_id == ledger.ids[endpoint]]
+        assert "evidence_unavailable" in affected.reasons
+        path.write_bytes(original)
+        assert reconcile(db, cut) == intact
+
+
+def test_transit_requires_receipt_proof_at_knowledge_revision_not_future_balance(
+    db, ledger, tmp_path
+):
+    at = "2024-06-24T04:00:00Z"
+
+    def closing(amount):
+        return control(amount, cut=at) | {"effective_date": "2024-06-23"}
+
+    ledger.admit("A", DEPOSIT, transfer(ledger, "B", "-1", cash=True), closing("99"))
+    ledger.admit("B", DEPOSIT, closing("100"))
+    receipt = transfer(ledger, "A", "1", cash=True, day=25)
+    ledger.admit("B", receipt)
+    prior = ledger.cut("AB", at)
+    book = replay(db, prior)
+    assert book.balance("transit", "USD") == Decimal(1)
+    assert book.balance("settled", "USD") == Decimal(199)
+    assert len(reconcile(db, prior).verified_accounts) == 2
+    confirmation = ledger.admit("B", receipt)
+    assert confirmation.corroborations
+    current = ledger.cut("AB", at)
+    assert len(reconcile(db, current).verified_accounts) == 2
+    (tmp_path / "blobs" / confirmation.digest).unlink()
+    assert len(reconcile(db, prior).verified_accounts) == 2
+    result = reconcile(db, current)
+    assert not result.verified_accounts
+    assert (
+        "evidence_unavailable"
+        in next(s for s in result.statuses if s.account_id == ledger.ids["A"]).reasons
+    )
+    assert replay(db, current).balance("transit", "USD") == Decimal(1)

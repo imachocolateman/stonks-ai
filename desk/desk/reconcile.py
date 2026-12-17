@@ -17,7 +17,7 @@ from psycopg.rows import dict_row
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from desk import evidence
-from desk.awards import awards
+from desk.awards import awards, tranche_states
 from desk.db import DB, ID, Cut
 from desk.imports import Basis, Movement
 from desk.journal import Book, Commodity, Gap, replay
@@ -147,6 +147,9 @@ class Reconciliation(_Record):
     coverage: Literal["partial", "unavailable"]
 
 
+_Statement = tuple[ID, Dimension, Basis, datetime | None]
+
+
 class _Source(_Record):
     id: ID
     account_id: ID
@@ -171,6 +174,15 @@ class _Source(_Record):
             commodity=self.data.currency or self.instrument_id,
             tranche=d.tranche if d.dimension == "award" else None,
         )
+
+    @property
+    def statement(self) -> _Statement:
+        return self.document_id, self.key.dimension, self.basis, self.instant
+
+    @property
+    def comparison_rule(self) -> tuple[str | None, int, bool]:
+        d = self.data.details
+        return d.rounding, d.precision, bool(d.cut)
 
     @property
     def instant(self) -> datetime | None:
@@ -213,7 +225,7 @@ class _Source(_Record):
         return None
 
 
-def _sources(db: DB, cut: Cut, origin_rows: tuple[ID, ...] = ()) -> dict[ID, _Source]:
+def _sources(db: DB, cut: Cut, evidence_rows: tuple[ID, ...] = ()) -> dict[ID, _Source]:
     with db.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
             """
@@ -226,9 +238,9 @@ def _sources(db: DB, cut: Cut, origin_rows: tuple[ID, ...] = ()) -> dict[ID, _So
             JOIN document b ON b.id=c.document_id
             WHERE (b.account_id=ANY(%s) OR r.id=ANY(%s))
                 AND j.revision<=%s AND d.status<>'header'
-            ORDER BY j.revision,r.id
+            ORDER BY j.revision,r.line,r.id
         """,
-            (list(cut.scope), list(origin_rows), cut.known_revision),
+            (list(cut.scope), list(evidence_rows), cut.known_revision),
         )
         # T3 checks distinct original locators. A previously admitted ledger
         # CSV cannot become independent evidence by re-labelling it an original.
@@ -258,6 +270,35 @@ def _decisions(db: DB, cut: Cut) -> tuple[Decision, ...]:
                 (list(cut.scope), cut.known_revision),
             )
         )
+
+
+def _retired_controls(decisions: tuple[Decision, ...]) -> set[ID]:
+    return {r.control_id for r in decisions if r.action == "correct"}
+
+
+def _active_sources(
+    sources: dict[ID, _Source], decisions: tuple[Decision, ...], at: datetime
+) -> tuple[dict[ID, list[_Source]], set[_Statement]]:
+    # Scope dates and comparisons must see exactly the same control rows.
+    retired = _retired_controls(decisions)
+    corrected = set()
+    active = defaultdict(list)
+    for source in sources.values():
+        if source.id in retired:
+            corrected.add(source.statement)
+            continue
+        if source.status == "control":
+            instant = source.instant
+            if instant and instant > at:
+                continue
+            if (
+                not instant
+                and source.data.effective_date
+                > at.astimezone(ZoneInfo(source.zone)).date()
+            ):
+                continue
+        active[source.account_id].append(source)
+    return active, corrected
 
 
 def _verify(db: DB, source: _Source) -> None:
@@ -306,7 +347,7 @@ def _validate_citations(db: DB, d: Resolution) -> None:
     ):
         raise ValueError("independent same-basis evidence required")
     _verify(db, new)
-    retired = {r.control_id for r in _decisions(db, cut) if r.action == "correct"}
+    retired = _retired_controls(_decisions(db, cut))
     if old.id in retired or new.id in retired:
         raise ValueError("superseded control")
     if d.action == "correct":
@@ -447,30 +488,29 @@ def _balances(book: Book, account: ID) -> dict[_Key, _Balance]:
     return result
 
 
-def _latest(sources: list[_Source], keys: set[_Key], at: datetime):
+def _latest(sources: list[_Source], keys: set[_Key], corrected: set[_Statement]):
     # Exhaustiveness applies only to the same statement, dimension and basis.
     groups = defaultdict(list)
     for s in sources:
-        if s.instant and s.instant > at:
-            continue
-        if (
-            not s.instant
-            and s.data.effective_date > at.astimezone(ZoneInfo(s.zone)).date()
-        ):
-            continue
-        groups[s.document_id, s.key.dimension, s.basis, s.instant].append(s)
+        groups[s.statement].append(s)
         keys.add(s.key)
     candidates = defaultdict(list)
     conflicting_coverage = set()
-    for (_, dimension, basis, instant), rows in groups.items():
+    for statement, rows in groups.items():
+        _, dimension, basis, _ = statement
         for row in rows:
             candidates[row.key, basis].append(row)
         coverage = {s.data.details.exhaustive for s in rows}
         if True in coverage and False in coverage:
             conflicting_coverage.update(s.id for s in rows)
+        # An edited statement no longer proves omissions: a corrected row
+        # must not reappear as an implied zero. Otherwise cite the first line
+        # only when the entire group supports the same comparison rule.
         if (
             coverage == {True}
+            and statement not in corrected
             and basis != "available"
+            and len({(s.data.effective_date, s.comparison_rule) for s in rows}) == 1
             and not any(s.problem() for s in rows)
         ):
             for key in keys - {s.key for s in rows}:
@@ -492,15 +532,7 @@ def _latest(sources: list[_Source], keys: set[_Key], at: datetime):
                 for s in rows
                 if not s.instant and s.data.effective_date >= latest_days[s.zone]
             )
-        values = {
-            (
-                _observed(s, key),
-                s.data.details.rounding,
-                s.data.details.precision,
-                bool(s.data.details.cut),
-            )
-            for s in current
-        }
+        values = {(_observed(s, key), s.comparison_rule) for s in current}
         for s in current:
             yield key, basis, s, len(values) > 1 or s.id in conflicting_coverage
 
@@ -645,13 +677,13 @@ def _checks(
     book: Book,
     account: ID,
     sources: list[_Source],
+    corrected: set[_Statement],
     decisions: tuple[Decision, ...],
     unavailable: set[ID],
     cash_covered: bool,
 ) -> list[Check]:
     at = book.cut.as_of
-    retired = {r.control_id for r in decisions if r.action == "correct"}
-    controls = [s for s in sources if s.status == "control" and s.id not in retired]
+    controls = [s for s in sources if s.status == "control"]
     # Include voids and old-version corrections, which aren't visible in Book.
     last_change = db.execute(
         "SELECT coalesce(max(revision),0) FROM event WHERE account_id=%s AND revision<=%s",
@@ -665,7 +697,7 @@ def _checks(
         and r.action == "add_evidence"
         and r.ends_at == at
         and r.revision > last_change
-        and r.evidence_id not in retired | unavailable
+        and r.evidence_id not in unavailable
         and r.evidence_id in independent
     }
     balances = _balances(book, account)
@@ -692,7 +724,7 @@ def _checks(
         )
 
     grouped = defaultdict(list)
-    for key, _, s, conflict in _latest(controls, keys, at):
+    for key, _, s, conflict in _latest(controls, keys, corrected):
         grouped[key].append((s, conflict))
     checks = []
     for key in keys:
@@ -735,7 +767,6 @@ def _checks(
             str(c.commodity),
             c.tranche or "",
             c.basis,
-            str(c.control_id),
         ),
     )
 
@@ -779,6 +810,59 @@ def _coverage_days(book: Book, account: ID, rows: list[_Source]) -> set[date]:
     return days or {at.date()}
 
 
+def _event_evidence(db: DB, book: Book) -> dict[ID, set[ID]]:
+    links = {e.logical_id: set(e.evidence) for e in book.events + book.origins}
+    # A boundary flow or confirmed transit depends on the opposite leg even
+    # when that leg is outside the report scope or not yet in the balances.
+    legs = {i for t in book.transfer_links for i in (t.outgoing_id, t.incoming_id)}
+    missing = legs - links.keys()
+    if missing:
+        links.update({i: {i} for i in missing})
+        for event, row in db.execute(
+            """SELECT logical_id,row_id FROM evidence_link
+               WHERE logical_id=ANY(%s) AND revision<=%s""",
+            (list(missing), book.cut.known_revision),
+        ):
+            links[event].add(row)
+    return links
+
+
+def _unavailable_rows(db: DB, sources: dict[ID, _Source]) -> set[ID]:
+    unavailable = set()
+    digest_ok: dict[str, bool] = {}
+    for source in sources.values():
+        for digest in (source.digest, source.original_digest):
+            if not digest:
+                continue
+            if digest not in digest_ok:
+                try:
+                    evidence.verify(db, digest)
+                    digest_ok[digest] = True
+                except (ValueError, OSError):
+                    digest_ok[digest] = False
+            if not digest_ok[digest]:
+                unavailable.add(source.id)
+    return unavailable
+
+
+def _unavailable_events(
+    book: Book, links: dict[ID, set[ID]], unavailable: set[ID]
+) -> set[ID]:
+    affected = {i for i, rows in links.items() if unavailable.intersection(rows)}
+    if not affected:
+        return affected
+    for transfer in book.transfer_links:
+        pair = (transfer.outgoing_id, transfer.incoming_id)
+        if affected.intersection(pair):
+            affected.update(pair)
+    # Parcel and sale lineage includes the delivery, not the tranche events
+    # that establish its restrictions and clearance, even after a transfer.
+    for state in tranche_states(book.events + book.origins):
+        if any(e.logical_id in affected for e in state.events):
+            affected.update(state.delivery_ids)
+    return affected
+
+
 def reconcile(db: DB, cut: Cut) -> Reconciliation:
     with localcontext(prec=80):
         return _reconcile(db, Cut.model_validate(cut))
@@ -799,29 +883,16 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
     book = replay(db, cut)
     parcels = inventory(book)
     decisions = _decisions(db, cut)
-    origin_rows = tuple(row for e in book.origins for row in e.evidence)
-    sources = _sources(db, cut, origin_rows)
-    unavailable = set(origin_rows) - sources.keys()
-    digest_ok: dict[str, bool] = {}
-    for source in sources.values():
-        for digest in (source.digest, source.original_digest):
-            if not digest:
-                continue
-            if digest not in digest_ok:
-                try:
-                    evidence.verify(db, digest)
-                    digest_ok[digest] = True
-                except (ValueError, OSError):
-                    digest_ok[digest] = False
-            if not digest_ok[digest]:
-                unavailable.add(source.id)
-    unavailable_origins = {
-        e.logical_id for e in book.origins if unavailable.intersection(e.evidence)
-    }
+    links = _event_evidence(db, book)
+    required = {row for rows in links.values() for row in rows}
+    sources = _sources(db, cut, tuple(required))
+    unavailable = _unavailable_rows(db, sources) | (required - sources.keys())
+    affected = _unavailable_events(book, links, unavailable)
+    active, corrected = _active_sources(sources, decisions, cut.as_of)
     statuses = {}
     all_checks = []
     for account in sorted(cut.scope):
-        rows = [s for s in sources.values() if s.account_id == account]
+        rows = active[account]
         ownership = {
             dispositions(day).get(account, "missing_scope")
             for day in _coverage_days(book, account, rows)
@@ -843,9 +914,8 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
             if p.account_id == account
         ]
         if any(
-            e.account_id == account and unavailable.intersection(e.evidence)
-            for e in book.events
-        ) or any(unavailable_origins.intersection(p.lineage) for p in basis_items):
+            e.account_id == account and e.logical_id in affected for e in book.events
+        ) or any(affected.intersection(p.lineage) for p in basis_items):
             gaps.add("evidence_unavailable")
         if any(
             r.account_id == account
@@ -860,6 +930,7 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
             book,
             account,
             rows,
+            corrected,
             decisions,
             unavailable,
             cash_covered=not blocked and disposition == "included",
@@ -873,7 +944,7 @@ def _reconcile(db: DB, cut: Cut) -> Reconciliation:
         if basis_items:
             basis = (
                 "incomplete"
-                if blocked
+                if quantity != "verified"
                 or any(p.basis_reason for p in basis_items)
                 or "pending_adjustment" in gaps
                 else "verified"
