@@ -18,7 +18,7 @@ from desk.imports import Amount, Positive
 from desk.income import Income, rolling_income, window_start
 from desk.journal import Book, Event
 from desk.lots import Inventory, inventory
-from desk.scope import Mandate, Text
+from desk.scope import Instrument, Mandate, Text
 from desk.transfers import match
 from desk.valuation import FX, Benchmark, Flow, Observation, Price, Valuation
 
@@ -113,6 +113,7 @@ class ScoreMandate(Mandate):
     reviews: tuple[IntervalReview, ...] = ()
     terms: tuple[BenchmarkTerms, ...] = ()
     benchmark_breaks: tuple[BenchmarkRole, ...] = ()
+    boundary_instruments: tuple[Instrument, ...] = ()
     event_fx: tuple[EventFX, ...] = ()
     payout_quotes: tuple[DistributionQuote, ...] = ()
 
@@ -431,53 +432,71 @@ def _statement(
     )
 
 
+def _boundary_mark(
+    sample: Valuation, commodity: str | ID, mandate: Mandate
+) -> Price | FX | None:
+    # Cumulative flow citations can include several quotes. As in T8, apply
+    # visible corrections before testing validity, even on a shortened deadline.
+    current: dict[datetime, Observation] = {}
+    for o in sample.observations:
+        m = o.mark
+        if not (
+            (isinstance(m, Price) and m.instrument_id == commodity)
+            or (isinstance(m, FX) and m.currency == commodity)
+        ):
+            continue
+        if o.revision > sample.cut.known_revision or m.available_at > sample.cut.as_of:
+            continue
+        prior = current.get(m.effective_at)
+        if prior is None or prior.revision < o.revision:
+            current[m.effective_at] = o
+    latest = max(
+        (o for o in current.values() if _valid(o, sample.cut.as_of, sample, mandate)),
+        key=lambda o: o.mark.effective_at,
+        default=None,
+    )
+    return latest.mark if latest else None
+
+
 def _same_basis(
     sample: Valuation,
     event: Event,
     flow: Flow,
     points: tuple[Valuation, ...],
-    mandate: Mandate,
+    mandate: ScoreMandate,
 ) -> bool:
-    at = flow.visible_at
     if not _statement(
         sample, event, flow.commodity if flow.kind != "award" else event.instrument_id
     ):
         return False
     if [f for f in sample.flows if f.event_id == flow.event_id] != [flow]:
         return False
-    eligible = [o for o in sample.observations if _valid(o, at, sample, mandate)]
     amount = flow.amount
     currency = flow.commodity
     if not isinstance(currency, str):
-        instrument = next(
-            (
-                pos.instrument
-                for p in points
-                for pos in p.positions
-                if pos.instrument.id == currency
-            ),
-            None,
-        )
-        # Cumulative flow citations can put an earlier price first after a full exit.
-        latest = max(
-            (
-                o
-                for o in eligible
-                if isinstance(o.mark, Price) and o.mark.instrument_id == currency
-            ),
-            key=lambda o: (o.mark.effective_at, o.revision),
-            default=None,
-        )
-        if not latest or not instrument:
+        instruments = {
+            pos.instrument
+            for p in points
+            for pos in p.positions
+            if pos.instrument.id == currency
+        }
+        instruments.update(i for i in mandate.boundary_instruments if i.id == currency)
+        if len(instruments) != 1:
             return False
-        amount *= latest.mark.price * instrument.multiplier
-        currency = latest.mark.currency
+        (instrument,) = instruments
+        price = _boundary_mark(sample, currency, mandate)
+        if (
+            not isinstance(price, Price)
+            or price.currency != instrument.quote_currency
+            or price.quote_unit != instrument.quote_unit
+        ):
+            return False
+        amount = amount * price.price * instrument.multiplier
+        currency = price.currency
     if currency == "AUD":
         return amount == flow.aud
-    return any(
-        isinstance(o.mark, FX) and amount * o.mark.aud_per_unit == flow.aud
-        for o in eligible
-    )
+    fx = _boundary_mark(sample, currency, mandate)
+    return isinstance(fx, FX) and amount * fx.aud_per_unit == flow.aud
 
 
 def _unambiguous(e: Event, book: Book, cash_ids: set[ID]) -> bool:

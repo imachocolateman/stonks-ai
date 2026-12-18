@@ -395,6 +395,33 @@ def _rates(marks: _Observations, book: Book) -> tuple[EventFX, ...]:
     return tuple(result)
 
 
+def _boundary_instruments(
+    db: DB, owner: ID, points: tuple[Valuation, ...]
+) -> tuple[Instrument, ...]:
+    # A purchase and full in-kind exit between statements can leave no
+    # sampled position carrying the immutable quote unit and multiplier.
+    needed = {
+        f.commodity
+        for p in points[1:]
+        for f in p.flows
+        if isinstance(f.commodity, ID)
+        and f.visible_at == p.cut.as_of
+        and f.aud is not None
+    }
+    needed.difference_update(pos.instrument.id for p in points for pos in p.positions)
+    if not needed:
+        return ()
+    with db.cursor(row_factory=dict_row) as cursor:
+        return tuple(
+            Instrument(**row)
+            for row in cursor.execute(
+                """SELECT id,issuer_id,security_class,kind,quote_currency,quote_unit,multiplier
+                FROM instrument WHERE owner_id=%s AND revision<=%s AND id=ANY(%s) ORDER BY id""",
+                (owner, points[-1].cut.known_revision, list(needed)),
+            )
+        )
+
+
 def _staggered(result: reconcile.Reconciliation) -> bool:
     # History and basis gaps are assessed separately by score. A wholly
     # unbridged account can also lack controls for newly opened commodities.
@@ -408,6 +435,18 @@ def _staggered(result: reconcile.Reconciliation) -> bool:
         }
         if status.eligible and not reasons:
             continue
+        # Only a journal day straddling *another* account's statement can
+        # be skipped. Never resolve the event time or waive an ambiguous control.
+        if "bridge_missing" in reasons and any(
+            g.reason == "cut_ambiguous" for g in status.journal_gaps
+        ):
+            if any(
+                c.account_id == status.account_id
+                and (c.reason == "cut_ambiguous" or c.statement_at == result.cut.as_of)
+                for c in result.checks
+            ):
+                return False
+            reasons.discard("cut_ambiguous")
         if "bridge_missing" in reasons and reasons <= {
             "bridge_missing",
             "missing_control",
@@ -479,6 +518,7 @@ def report(db: DB, cut: Cut) -> Report:
                 reviews=_reviews(db, owner, cut),
                 terms=terms,
                 benchmark_breaks=breaks,
+                boundary_instruments=_boundary_instruments(db, owner, points),
             )
             _, caps, _ = _policies(db, owner, book, closing.reconciliation)
             marks = _Observations(db, owner, cut, caps)

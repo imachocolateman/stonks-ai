@@ -13,9 +13,9 @@ from desk import evidence
 from desk.db import Cut
 from desk.imports import HEADER, ImportScope, Movement, approve, preview
 from desk.income import Income
-from desk.journal import Book, Event, Posting, post
+from desk.journal import Book, Event, Posting, post, replay
 from desk.performance import BenchmarkTerms, Distribution, ScoreMandate, score
-from desk.reconcile import Check, Reconciliation, Status
+from desk.reconcile import Check, Reconciliation, Status, reconcile
 from desk.reports import pin_review, record_review, record_terms, report
 from desk.scope import (
     Account,
@@ -499,7 +499,12 @@ def test_leap_clamp_and_ambiguous_window():
 
 
 @pytest.fixture
-def ledger(db, tmp_path, monkeypatch):
+def equity_multiplier():
+    return D(1)
+
+
+@pytest.fixture
+def ledger(db, tmp_path, monkeypatch, equity_multiplier):
     monkeypatch.setenv("DESK_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     period = Interval(start=date(2023, 12, 1), end=date(2025, 1, 2))
     owner = uuid4()
@@ -519,7 +524,9 @@ def ledger(db, tmp_path, monkeypatch):
         ),
     )
     passive = EQUITY.model_copy(update={"id": PASSIVE})
-    foreign = EQUITY.model_copy(update={"quote_currency": "USD"})
+    foreign = EQUITY.model_copy(
+        update={"quote_currency": "USD", "multiplier": equity_multiplier}
+    )
     onboard(
         db,
         MandateDraft(
@@ -562,7 +569,7 @@ def ledger(db, tmp_path, monkeypatch):
             ),
         )
 
-    def admit(*rows, account=ACCOUNT):
+    def admit(*rows, account=ACCOUNT, zone="UTC", basis="trade_date"):
         ref = str(uuid4())
         original = tmp_path / "statement"
         original.write_text(ref + json.dumps(rows))
@@ -571,8 +578,8 @@ def ledger(db, tmp_path, monkeypatch):
             account_id=account,
             source_ref=ref,
             period=period,
-            basis="trade_date",
-            zone="UTC",
+            basis=basis,
+            zone=zone,
             issued=END.date(),
             observed=END,
             rights="synthetic",
@@ -1174,13 +1181,22 @@ def other_account(ledger):
     second = ledger.account.model_copy(
         update={"id": uuid4(), "private_key": uuid4(), "masked_label": "B"}
     )
-    ledger.update(START - DAY, END + DAY, accounts=(ledger.account, second))
+    ledger.update(START - 2 * DAY, END + DAY, accounts=(ledger.account, second))
     return second.id
 
 
 @pytest.mark.parametrize(
     "case",
-    ["quiet", "deposit", "transfer", "difference", "common", "new_currency", "partial"],
+    [
+        "quiet",
+        "deposit",
+        "transfer",
+        "next_day_receipt",
+        "difference",
+        "common",
+        "new_currency",
+        "partial",
+    ],
 )
 def test_consolidated_staggered_statement_cadence(db, ledger, other_account, case):
     x = ledger
@@ -1192,12 +1208,18 @@ def test_consolidated_staggered_statement_cadence(db, ledger, other_account, cas
     if case == "deposit":
         x.admit(row("deposit", mid, "50"))
         a = "150"
-    elif case == "transfer":
+    elif case in ("transfer", "next_day_receipt"):
         x.admit(
             row("transfer", mid, "-20", reference="pair", counterparty_ref=str(other))
         )
         x.admit(
-            row("transfer", mid, "20", reference="pair", counterparty_ref=str(ACCOUNT)),
+            row(
+                "transfer",
+                mid + DAY if case == "next_day_receipt" else mid,
+                "20",
+                reference="pair",
+                counterparty_ref=str(ACCOUNT),
+            ),
             account=other,
         )
         a, b = "80", "120"
@@ -1445,3 +1467,283 @@ def test_consecutive_in_kind_outflows_use_latest_price_on_exit(
     assert [f.aud for f in current.valuation.flows] == [-10, -21]
     r = current.scorecard
     assert r.change == 11 and r.twr == D(".1") and r.drawdown == 0
+    # A first matching position cannot override contradictory evidence later.
+    opening, middle, closing = current.points
+    (pos,) = middle.positions
+    wrong = pos.instrument.model_copy(update={"multiplier": D(2)})
+    altered = middle.model_copy(
+        update={"positions": (pos.model_copy(update={"instrument": wrong}),)}
+    )
+    conflict = score(
+        (opening, altered, closing), replay(db, current.cut), current.mandate
+    )
+    assert conflict.twr is conflict.drawdown is None
+    assert "boundary_missing" in conflict.reasons
+    assert not current.mandate.boundary_instruments
+
+
+@pytest.mark.parametrize(
+    "monthly_zone,annual_zone",
+    [("UTC", "UTC"), ("Australia/Sydney", "America/New_York")],
+)
+@pytest.mark.parametrize("on_monthly", [False, True])
+def test_staggered_date_only_activity_at_monthly_close(
+    db, ledger, other_account, monthly_zone, annual_zone, on_monthly
+):
+    x = ledger
+    scope = (ACCOUNT, other_account)
+    mid = datetime(2024, 2, 1, tzinfo=ZoneInfo(monthly_zone)).astimezone(UTC)
+    affected = ACCOUNT if on_monthly else other_account
+    for account, zone in zip(scope, (monthly_zone, annual_zone), strict=True):
+        tz = ZoneInfo(zone)
+        x.admit(row("opening_cash", START - DAY, "100"), account=account, zone=zone)
+        if account == affected:
+            # A date-only fee starting at midnight in UTC, or straddling
+            # Sydney's month end in New York. No execution time is known.
+            x.admit(
+                row("fee", mid.astimezone(tz) + DAY, "-1"), account=account, zone=zone
+            )
+        controls = [
+            control(at, amount)
+            | {"effective_date": at.astimezone(tz).date().isoformat()}
+            for at, amount in (
+                (START, "100"),
+                (END, "99" if account == affected else "100"),
+            )
+        ]
+        if account == ACCOUNT:
+            controls.append(control(mid.astimezone(tz), "100"))
+        x.review(x.admit(*controls, account=account, zone=zone), account=account)
+    partial = reconcile(db, x.cut(mid, scope))
+    assert affected in partial.excluded
+    assert any(
+        g.reason == "cut_ambiguous"
+        for s in partial.statuses
+        if s.account_id == affected
+        for g in s.journal_gaps
+    )
+    current = report(db, x.cut(scope=scope))
+    r = current.scorecard
+    if on_monthly:
+        assert len(current.points) == 3
+        assert r.change is r.twr is r.xirr is r.drawdown is r.income.pre_tax is None
+    else:
+        assert [p.cut.as_of for p in current.points] == [START, END]
+        assert r.income.pre_tax == r.change == -1
+        assert r.twr == r.drawdown == D("-.005")
+        assert f"{r.xirr:.6f}" == "-0.004986"
+
+
+@pytest.mark.parametrize("with_fee", [True, False])
+def test_staggered_ambiguous_control_is_not_a_journal_timing_gap(
+    db, ledger, other_account, with_fee
+):
+    x = ledger
+    mid = START + 31 * DAY
+    x.admit(row("opening_cash", START, "100"))
+    x.review(x.admit(control(START, "100"), control(mid, "100"), control(END, "100")))
+    x.admit(row("opening_cash", START, "100"), account=other_account)
+    if with_fee:
+        x.admit(row("fee", mid + DAY, "-1"), account=other_account)
+    x.review(
+        x.admit(
+            control(START, "100"),
+            control(END, "99" if with_fee else "100"),
+            account=other_account,
+        ),
+        account=other_account,
+    )
+    # A control whose declared local date disagrees with its cut is not a
+    # harmless date-only event. Availability does not itself create a sample.
+    x.admit(
+        row(
+            "control",
+            mid - 2 * DAY,
+            "100",
+            dimension="cash",
+            precision=2,
+            basis="available",
+            cut=(mid - DAY).isoformat(),
+        ),
+        account=other_account,
+        basis="available",
+    )
+    current = report(db, x.cut(scope=(ACCOUNT, other_account)))
+    assert any(
+        c.reason == "cut_ambiguous" for c in current.points[1].reconciliation.checks
+    )
+    assert current.scorecard.change is current.scorecard.income.pre_tax is None
+
+
+@pytest.mark.parametrize("monthly", [True, False])
+def test_staggered_pending_adjustment_blocks_income_not_returns(
+    db, ledger, other_account, monthly
+):
+    x = ledger
+    mid = START + 31 * DAY
+    x.admit(row("opening_units", START, units="1", ref="lot", basis_aud="10"))
+    x.admit(row("opening_cash", START, "100"), account=other_account)
+    with pytest.raises(ValueError, match="negative basis"):
+        x.admit(
+            row(
+                "basis_adjustment",
+                START + 5 * DAY,
+                "-11",
+                authority="synthetic",
+                period={"start": "2024-01-01", "end": "2024-02-01"},
+                allocation_ref="lot",
+            )
+            | {"instrument_ref": "XASX:SYN"}
+        )
+    times = (START, mid, END) if monthly else (START, END)
+    x.review(x.admit(*(control(t, None, "1") for t in times)))
+    for t in times:
+        x.marks(usd_price(t, 10), FX(**citation(t), currency="USD", aud_per_unit="1"))
+    other_times = (START, END) if monthly else (START, mid, END)
+    x.review(
+        x.admit(*(control(t, "100") for t in other_times), account=other_account),
+        account=other_account,
+    )
+    current = report(db, x.cut(scope=(ACCOUNT, other_account)))
+    assert len(current.points) == 2
+    r = current.scorecard
+    assert r.change == r.twr == r.xirr == r.drawdown == 0
+    assert r.income.pre_tax is None and r.income.reasons == ("pending_adjustment",)
+
+
+@pytest.mark.parametrize("same_instant", [True, False])
+def test_foreign_flow_rejects_superseded_fx_even_if_still_in_date(
+    db, ledger, same_instant
+):
+    x = ledger
+    x.admit(
+        row("opening_cash", START, "100", currency="USD"),
+        row("deposit", END, "50", currency="USD"),
+    )
+    x.review(
+        x.admit(
+            control(START, "100") | {"currency": "USD"},
+            control(END, "150") | {"currency": "USD"},
+        )
+    )
+    x.marks(FX(**citation(START), currency="USD", aud_per_unit="1"))
+    x.marks(
+        FX(
+            **(citation(END if same_instant else END - DAY) | {"valid_until": END}),
+            currency="USD",
+            aud_per_unit="2",
+        )
+    )
+    old = report(db, x.cut())
+    assert old.scorecard.twr == 1 and old.valuation.flows[0].aud == 100
+    x.marks(FX(**citation(END), currency="USD", aud_per_unit="3"))
+    current = report(db, x.cut())
+    assert current.scorecard.twr == 2 and current.valuation.flows[0].aud == 150
+    # Cumulative observations may include both rates. Only the latest
+    # eligible one can corroborate the signed conversion at the sample.
+    both = (*old.valuation.observations, *current.valuation.observations)
+    book = replay(db, current.cut)
+    for flows in (current.valuation.flows, old.valuation.flows):
+        end = current.valuation.model_copy(
+            update={"observations": both, "flows": flows}
+        )
+        r = score((current.points[0], end), book, current.mandate)
+        if flows == old.valuation.flows:
+            assert r.twr is r.drawdown is None and "boundary_missing" in r.reasons
+        else:
+            assert r.twr == 2
+
+
+@pytest.mark.parametrize("equity_multiplier", [D(5)])
+def test_in_kind_exit_between_samples_requires_proven_multiplier_and_quote(
+    db, ledger, other_account
+):
+    x = ledger
+    trade = START + 10 * DAY
+    x.admit(
+        row("opening_cash", START, "100", currency="USD"),
+        row(
+            "buy",
+            trade,
+            "-50",
+            units="1",
+            currency="USD",
+            price="10",
+            fee="0",
+            ref="lot",
+        ),
+        row("settlement", trade + DAY, "-50", currency="USD", execution_ref="lot"),
+        row(
+            "transfer",
+            END,
+            units="-1",
+            reference="exit",
+            counterparty_ref=str(other_account),
+            parcel_ref="lot",
+        ),
+    )
+    x.admit(
+        row(
+            "transfer", END, units="1", reference="exit", counterparty_ref=str(ACCOUNT)
+        ),
+        account=other_account,
+    )
+    x.review(
+        x.admit(
+            control(START, "100") | {"currency": "USD"},
+            control(END, "50") | {"currency": "USD"},
+            control(END, None, "0"),
+        )
+    )
+    for at in (START, END):
+        x.marks(FX(**citation(at), currency="USD", aud_per_unit="2"))
+    missing = report(db, x.cut())
+    assert missing.scorecard.change is missing.scorecard.twr is None
+    assert not missing.mandate.boundary_instruments
+    x.marks(usd_price(END, 12))
+    current = report(db, x.cut())
+    assert not any(p.positions for p in current.points)
+    assert current.valuation.flows[0].aud == -120
+    assert current.scorecard.change == 20
+    assert current.scorecard.twr == D(".1") and current.scorecard.drawdown == 0
+    assert report(db, current.cut).digest == current.digest
+    assert report(db, missing.cut).digest == missing.digest
+    policy = current.mandate
+    (instrument,) = policy.boundary_instruments
+    assert instrument.id == EQUITY.id and instrument.multiplier == 5
+    book = replay(db, current.cut)
+    for instruments in (
+        (),
+        (instrument.model_copy(update={"multiplier": D(1)}),),
+        (instrument.model_copy(update={"quote_unit": "cents"}),),
+        (instrument.model_copy(update={"quote_currency": "AUD"}),),
+    ):
+        bad = policy.model_copy(update={"boundary_instruments": instruments})
+        r = score(current.points, book, bad)
+        assert r.twr is r.drawdown is None and "boundary_missing" in r.reasons
+    for expired_type in (FX, Price):
+        # T8 corrections may shorten validity at the same effective instant.
+        # A stale correction must not revive the original longer deadline.
+        older = []
+        corrected = []
+        for o in current.valuation.observations:
+            if not isinstance(o.mark, expired_type):
+                corrected.append(o)
+                continue
+            mark = o.mark.model_copy(update={"effective_at": END - DAY})
+            older.append(
+                Observation(
+                    mark=mark.model_copy(update={"id": uuid4()}),
+                    revision=o.revision - 1,
+                )
+            )
+            corrected.append(
+                Observation(
+                    mark=mark.model_copy(update={"valid_until": END - DAY}),
+                    revision=o.revision,
+                )
+            )
+        for observations in (tuple(corrected), (*older, *corrected)):
+            end = current.valuation.model_copy(update={"observations": observations})
+            r = score((current.points[0], end), book, policy)
+            assert r.twr is r.drawdown is None and "boundary_missing" in r.reasons
