@@ -16,8 +16,17 @@ from desk.jobs import run_one
 from desk.journal import post
 from desk.reports import record_review, report
 from desk.review import Action, ReviewEntry, Statement, review, save_review
-from desk.scope import Account, Interval, Mandate, MandateDraft, Ownership, onboard
-from desk.valuation import FX, Netting, record_marks
+from desk.scope import (
+    Account,
+    AliasAssignment,
+    Instrument,
+    Interval,
+    Mandate,
+    MandateDraft,
+    Ownership,
+    onboard,
+)
+from desk.valuation import FX, Netting, Price, record_marks
 
 DAY = timedelta(days=1)
 NOW = datetime(2025, 6, 30, 12, tzinfo=UTC)
@@ -46,7 +55,12 @@ def owner(db, monkeypatch, tmp_path):
         return db.execute("SELECT revision FROM owner").fetchone()[0]
 
     def configure(
-        expected=0, effective=period, coverage=period, ownership=period, **changes
+        expected=0,
+        effective=period,
+        coverage=period,
+        ownership=period,
+        fund=None,
+        **changes,
     ):
         onboard(
             db,
@@ -56,6 +70,19 @@ def owner(db, monkeypatch, tmp_path):
                 effective=effective,
                 mandate=Mandate(**(settings | changes)),
                 restrictions=(),
+                instruments=(fund,) if fund else (),
+                aliases=(
+                    AliasAssignment(
+                        id=uuid4(),
+                        namespace="ticker",
+                        venue="XASX",
+                        value="SYN",
+                        instrument_id=fund.id,
+                        effective=period,
+                    ),
+                )
+                if fund
+                else (),
                 accounts=(
                     Account(
                         id=account,
@@ -81,10 +108,10 @@ def owner(db, monkeypatch, tmp_path):
 
     configure()
 
-    def admit(*rows, basis="trade_date", currency="AUD"):
+    def admit(*rows, basis="trade_date", currency="AUD", quantity=None):
         original = tmp_path / "original"
         ref = str(uuid4())
-        original.write_text(ref + json.dumps(rows, default=str))
+        original.write_text(ref + json.dumps((rows, quantity), default=str))
         file = tmp_path / "rows.csv"
         with file.open("w", newline="") as f:
             writer = csv.DictWriter(f, HEADER.split(","))
@@ -94,10 +121,12 @@ def owner(db, monkeypatch, tmp_path):
                 if kind == "control":
                     details.update(
                         basis=basis,
-                        dimension="cash",
+                        dimension="units" if quantity else "cash",
                         cut=when.isoformat(),
                         precision=2,
                     )
+                elif kind == "buy":
+                    details["price"] = "10"
                 writer.writerow(
                     {
                         "account_ref": str(account),
@@ -109,7 +138,13 @@ def owner(db, monkeypatch, tmp_path):
                         "effective_date": (when if kind == "control" else when - DAY)
                         .date()
                         .isoformat(),
-                        "currency": currency,
+                        "instrument_ref": "XASX:SYN" if quantity else None,
+                        "quantity": quantity,
+                        "settlement_date": (when + DAY).date().isoformat()
+                        if kind == "buy"
+                        else None,
+                        "fee": "0" if kind == "buy" else None,
+                        "currency": currency if amount is not None else None,
                         "gross": amount,
                         "details_json": json.dumps(details),
                     }
@@ -320,7 +355,8 @@ def test_unpriced_reservations_block_clearance(db, owner, changes):
     assert b.lines[0].aud is None and b.service.amortised is None
 
 
-def test_fx_pins_evidence_and_charge_day(db, owner):
+@pytest.fixture
+def billed_fx(db, owner):
     x = owner
     with db.transaction():
         digest = evidence.store(db, b"synthetic fx", None)
@@ -344,12 +380,39 @@ def test_fx_pins_evidence_and_charge_day(db, owner):
         charged_on=NOW.date(),
         status="bill",
     )
+    return mark
+
+
+def test_fx_pins_evidence_and_charge_day(db, owner, billed_fx):
     b = budget(db, MONTH)
     assert b.service.billed == D("7.5") and b.lines[0].gross == 5 and b.clear
-    x.spend("2", currency="USD", fx_id=mark.id, charged_on=MONTH)
+    owner.spend("2", currency="USD", fx_id=billed_fx.id, charged_on=MONTH)
     assert not budget(db, MONTH).clear
-    db.execute("UPDATE blob SET unavailable_at=now() WHERE digest=%s", (digest,))
+    db.execute(
+        "UPDATE blob SET unavailable_at=now() WHERE digest=%s", (billed_fx.digest,)
+    )
     assert all(line.aud is None for line in budget(db, MONTH).lines)
+
+
+def test_budget_uses_utc_for_fx_retention(db, billed_fx):
+    with db.transaction():
+        utc = db.execute("SELECT now() AT TIME ZONE 'UTC'").fetchone()[0]
+        # Put the session on a different date regardless of the test start time.
+        if utc.hour < 10:
+            db.execute("SET LOCAL TIME ZONE 'Pacific/Pago_Pago'")
+        else:
+            db.execute("SET LOCAL TIME ZONE 'Pacific/Kiritimati'")
+        local = db.execute("SELECT CURRENT_DATE").fetchone()[0]
+        assert local != utc.date()
+        db.execute(
+            "UPDATE blob SET retain_until=%s WHERE digest=%s",
+            (min(local, utc.date()), billed_fx.digest),
+        )
+        result = budget(db, MONTH)
+        assert result.clear == (utc.date() < local)
+        assert result.lines[0].reason == (
+            None if result.clear else "fx_evidence_unavailable"
+        )
 
 
 def test_unknown_limits_and_validation(db, owner):
@@ -393,6 +456,62 @@ def test_quiet_statement_due_fy_and_time(db, owner):
         x.save(snapshot)
     with pytest.raises(ValueError):
         review(db, current, NOW.replace(tzinfo=None))
+
+
+@pytest.mark.parametrize("reason", ["weights_missing", "price_missing", "fx_missing"])
+def test_missing_etf_weights_or_benchmark_quote_prevents_quiet_review(
+    db, owner, reason
+):
+    held = reason == "weights_missing"
+    fund = Instrument(
+        id=uuid4(),
+        issuer_id=uuid4(),
+        security_class="ordinary",
+        kind="etf",
+        quote_currency="AUD" if held else "USD",
+        quote_unit="unit",
+        multiplier="1",
+    )
+    owner.configure(
+        owner.revision(),
+        fund=fund,
+        portfolio_benchmark_id=None if held else fund.id,
+    )
+    if held:
+        owner.admit(("buy", NOW, "-100"), quantity="10")
+        owner.admit(("control", NOW, None), quantity="10")
+    if reason != "price_missing":
+        with db.transaction():
+            digest = evidence.store(db, b"synthetic prices", None)
+        price = Price(
+            digest=digest,
+            locator="page:1",
+            source="synthetic",
+            licence="fixture",
+            instrument_id=fund.id,
+            currency=fund.quote_currency,
+            quote_unit=fund.quote_unit,
+            price="10",
+            unadjusted=True,
+            effective_at=NOW,
+            available_at=NOW,
+            valid_until=NOW,
+        )
+        record_marks(db, owner.id, owner.revision(), (price,))
+    owner.save(owner.setup(closing="0" if held else "100"))
+    snapshot = owner.current()
+    closing = snapshot.valuation
+    assert not closing.exclusions and snapshot.scorecard.drawdown == 0
+    if held:
+        assert closing.positions[0].weights_reason == reason
+    else:
+        assert closing.benchmarks[0].reason == reason
+    result = review(db, snapshot, NOW)
+    assert not result.all_clear
+    (alert,) = result.items
+    assert alert.kind == "valuation" and alert.reason == reason
+    assert alert.evidence_ids == (fund.id,)
+    assert alert.account_id == (owner.account if held else None)
 
 
 def test_dismissal_preserves_dispute_with_evidence(db, owner):
@@ -475,6 +594,22 @@ def test_bill_renewal_and_overdue_review(db, owner, updated):
     assert result.all_clear == (updated is not None)
     if not updated:
         assert result.items[0].kind == "renewal_due"
+
+
+@pytest.mark.parametrize("delay", [0, 1])
+def test_bill_clears_same_month_renewal_on_or_after_due_date(db, owner, delay):
+    due = MONTH + 14 * DAY
+    fixed = owner.spend("3", renews_on=due)
+    owner.spend(
+        "4",
+        status="bill",
+        obligation_id=fixed.obligation_id,
+        charged_on=due + delay * DAY,
+    )
+    owner.save(owner.setup())
+    result = review(db, owner.current(), NOW)
+    assert result.budget.service.billed == 4
+    assert result.budget.renewals == () and result.all_clear
 
 
 def test_unknown_annual_price_months_one_twelve_thirteen(db, owner):

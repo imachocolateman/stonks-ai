@@ -418,19 +418,17 @@ def _queue(db: DB, report: Report, now: datetime, revision: int) -> Review:
                 account=cash.account_id,
                 currency=cash.currency,
             )
+
+    def mark_gap(reason: str | None, instrument: ID, account: ID | None = None) -> None:
+        if reason:
+            kind = "valuation" if reason.endswith("_missing") else "stale_source"
+            add(kind, reason, account=account, links=(instrument,))
+
     for benchmark in closing.benchmarks:
-        if benchmark.reason and benchmark.reason.endswith(
-            ("_stale", "_evidence_unavailable")
-        ):
-            add("stale_source", benchmark.reason, links=(benchmark.instrument_id,))
+        mark_gap(benchmark.reason, benchmark.instrument_id)
     for position in closing.positions:
-        if position.weights_reason in ("weights_stale", "weights_evidence_unavailable"):
-            add(
-                "stale_source",
-                position.weights_reason,
-                account=position.account_id,
-                links=(position.instrument.id,),
-            )
+        mark_gap(position.weights_reason, position.instrument.id, position.account_id)
+
     drawdown = report.scorecard.drawdown
     if threshold is None or drawdown is None:
         add("drawdown_unknown")

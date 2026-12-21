@@ -208,6 +208,7 @@ def budget(db: DB, month: date) -> Budget:
     policy_date = month
     month = policy_date.replace(day=1)
     with db.transaction(), localcontext(prec=80):
+        db.execute("SET LOCAL TIME ZONE 'UTC'")
         row = db.execute("SELECT id,revision FROM owner FOR SHARE").fetchone()
         if not row:
             raise ValueError("missing owner")
@@ -229,7 +230,7 @@ def budget(db: DB, month: date) -> Budget:
             due = charge.renews_on or (
                 date.fromisoformat(prior_due) if prior_due else None
             )
-            if due:
+            if due and due > charge.charged_on:
                 renewals[charge.obligation_id] = Renewal(
                     obligation_id=charge.obligation_id,
                     provider=charge.provider,
