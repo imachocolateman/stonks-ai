@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -18,7 +19,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from desk import evidence
 from desk.db import DB, Cut, migrate
-from desk.exchange import _private
+from desk.exchange import _private, _publish
 from desk.imports import ImportScope, approve, preview
 from desk.jobs import _check_import_proof
 from desk.journal import post, replace_opening
@@ -230,6 +231,8 @@ def backup(db: DB, target: Path) -> BackupManifest:
                 "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename"
             )
         ]
+        if not tables:
+            raise ValueError("migration mismatch")
         db.execute(
             sql.SQL("LOCK TABLE {} IN SHARE MODE NOWAIT").format(
                 sql.SQL(",").join(tables)
@@ -261,19 +264,20 @@ def backup(db: DB, target: Path) -> BackupManifest:
             parts.append(data)
         nonce = os.urandom(12)
         encrypted = cipher.encrypt(nonce, b"".join(parts), FORMAT)
-        with os.fdopen(
-            os.open(
-                target.name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o600,
-                dir_fd=directory,
-            ),
-            "wb",
-        ) as out:
-            out.write(nonce)
-            out.write(encrypted)
-            out.flush()
-            os.fsync(out.fileno())
+        stage = ".backup-" + uuid4().hex
+        fd = os.open(
+            stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory
+        )
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(nonce)
+                out.write(encrypted)
+                out.flush()
+                os.fsync(out.fileno())
+            _publish(directory, stage, target.name)
+        except BaseException:
+            os.unlink(stage, dir_fd=directory)
+            raise
         os.fsync(directory)
         return manifest
 

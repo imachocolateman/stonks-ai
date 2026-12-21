@@ -3,8 +3,12 @@
 import csv
 import json
 import os
+import signal
+import subprocess
+import sys
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -587,6 +591,118 @@ def test_empty_only_and_wrong_key_schema_or_missing(db, recovery, monkeypatch):
         backup(db, a.path.parent / "invalid")
 
 
+def test_backup_rejects_unmigrated_database(recovery):
+    from desk.backup import backup
+
+    with pytest.raises(ValueError, match="migration mismatch"):
+        backup(recovery.empty, recovery.path)
+    assert not recovery.path.exists()
+
+
+def test_backup_failed_sync_leaves_no_archive_or_stage(db, recovery, monkeypatch):
+    from desk.backup import backup
+
+    def failed_sync(fd):
+        raise OSError("archive sync failed")
+
+    monkeypatch.setattr(os, "fsync", failed_sync)
+    with pytest.raises(OSError, match="archive sync failed"):
+        backup(db, recovery.path)
+    assert not list(recovery.path.parent.iterdir())
+
+
+def test_backup_publication_never_replaces_racing_file(db, recovery, monkeypatch):
+    from desk.backup import backup
+
+    sync = os.fsync
+
+    def race(fd):
+        sync(fd)
+        with recovery.path.open("xb") as other:
+            other.write(b"preserve")
+
+    monkeypatch.setattr(os, "fsync", race)
+    with pytest.raises(FileExistsError):
+        backup(db, recovery.path)
+    assert list(recovery.path.parent.iterdir()) == [recovery.path]
+    assert recovery.path.read_bytes() == b"preserve"
+
+
+def test_worker_posts_both_queued_approvals_once(db, recovery, tmp_path):
+    x = setup(db, tmp_path, "duplicate_overlap")
+    first = x.admit(0, row("a", "deposit", 1, "10"), queue=True)
+    second = x.admit(0, row("b", "deposit", 2, "20"), queue=True)
+    assert (first.revision, second.revision) == (2, 3)
+    assert jobs.run_one(db, T)
+    assert jobs.run_one(db, T)
+    assert not jobs.run_one(db, T + jobs.LEASE)
+    assert db.execute(
+        "SELECT status,attempts FROM job WHERE work_key LIKE 'import:%'"
+    ).fetchall() == [("succeeded", 1), ("succeeded", 1)]
+    assert (
+        db.execute("""SELECT b.revision,j.checkpoint FROM journal_batch b
+        JOIN job j ON j.work_key='import:'||b.batch_id::text ORDER BY b.revision""").fetchall()
+        == [(4, {"revision": 4}), (5, {"revision": 5})]
+    )
+    assert dict(
+        db.execute("SELECT batch_id,count(*) FROM event GROUP BY batch_id")
+    ) == {
+        first.id: 1,
+        second.id: 1,
+    }
+
+
+def test_worker_cli_resumes_restored_queue(db, recovery, tmp_path, monkeypatch):
+    from desk.backup import backup, restore_check
+
+    x = setup(db, tmp_path, "duplicate_overlap")
+    x.admit(0, row("queued", "deposit", 1, "10"), queue=True)
+    x.admit(0, row("intervening", "deposit", 2, "20"))
+    backup(db, recovery.path)
+    monkeypatch.setenv("DESK_EVIDENCE_ROOT", str(recovery.destination))
+    restored = recovery.empty
+    assert restore_check(recovery.path, restored).acknowledged == 0
+    query = "SELECT status,attempts FROM job WHERE work_key LIKE 'import:%'"
+    assert restored.execute(query).fetchone() == ("queued", 0)
+    env = {
+        "DESK_DB_PORT": str(restored.info.port),
+        "DESK_DB_USER": restored.info.user,
+        "DESK_DB_NAME": restored.info.dbname,
+        "DESK_DB_PASSWORD": os.environ["DESK_TEST_PASSWORD"],
+        "DESK_EVIDENCE_ROOT": str(recovery.destination),
+    }
+    with subprocess.Popen([sys.executable, "-m", "desk.worker"], env=env) as worker:
+        try:
+            deadline = monotonic() + 10
+            while monotonic() < deadline and worker.poll() is None:
+                status, attempts = restored.execute(query).fetchone()
+                if attempts and status != "running":
+                    break
+                sleep(0.05)
+            assert restored.execute(query).fetchone() == ("succeeded", 1)
+            assert restored.execute("SELECT count(*) FROM event").fetchone() == (2,)
+            worker.send_signal(signal.SIGINT)
+            assert worker.wait(timeout=5) == 0
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+
+
+def test_worker_cli_missing_configuration():
+    result = subprocess.run(
+        [sys.executable, "-m", "desk.worker"],
+        env={},
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 1 and not result.stdout
+    assert (
+        result.stderr.strip()
+        == b"Worker stopped; check local configuration and database"
+    )
+
+
 def test_crash_after_domain_commit_and_failed_import(
     db, connect_db, recovery, tmp_path, monkeypatch
 ):
@@ -611,7 +727,7 @@ def test_crash_after_domain_commit_and_failed_import(
         assert not jobs.run_one(restart, T + jobs.LEASE / 2)
         assert jobs.run_one(restart, T + jobs.LEASE)
     monkeypatch.setenv("DESK_EVIDENCE_ROOT", str(recovery.destination))
-    restore_check(recovery.path, recovery.empty)
+    assert restore_check(recovery.path, recovery.empty).acknowledged == 1
     for target in (db, recovery.empty):
         assert target.execute(
             "SELECT status,attempts FROM job WHERE work_key LIKE 'import:%'"

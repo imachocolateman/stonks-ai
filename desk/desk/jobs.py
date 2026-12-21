@@ -121,14 +121,16 @@ def _post_import(db: DB, claim: Claim, now: datetime, started: float) -> None:
             return
         batch_id = ID(key.removeprefix("import:"))
         stored = db.execute(
-            """SELECT p.id,p.revision FROM import_approval a
-            JOIN import_preview p ON p.id=a.preview_id WHERE a.id=%s""",
+            """SELECT p.id,p.revision,o.revision FROM import_approval a
+            JOIN import_preview p ON p.id=a.preview_id JOIN owner o ON o.id=a.owner_id
+            WHERE a.id=%s FOR UPDATE OF o""",
             (batch_id,),
         ).fetchone()
         if not stored or key != f"import:{batch_id}":
             raise ValueError("unknown approval")
-        batch = approve(db, *stored)
-        revision = post(db, batch, batch.revision)
+        preview_id, preview_revision, current_revision = stored
+        batch = approve(db, preview_id, preview_revision)
+        revision = post(db, batch, current_revision)
         db.execute(
             "UPDATE job SET checkpoint=%s WHERE id=%s",
             (Jsonb({"revision": revision}), claim.id),
