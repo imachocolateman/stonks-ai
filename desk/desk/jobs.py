@@ -47,7 +47,11 @@ def _claim(db: DB, now: datetime) -> Claim | None:
             SELECT id, attempts, completed_at FROM job
             WHERE (status = 'queued' AND (retry_at IS NULL OR retry_at <= %s))
                OR (status = 'running' AND lease_until <= %s)
-            ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
+            ORDER BY (
+                SELECT a.revision FROM import_approval a
+                WHERE job.work_key = 'import:' || a.id::text
+            ) NULLS LAST, id
+            FOR UPDATE SKIP LOCKED LIMIT 1
             """,
             (now, now),
         ).fetchone()

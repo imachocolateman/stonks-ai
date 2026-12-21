@@ -6,11 +6,13 @@ from time import sleep
 
 from psycopg import Error
 
+from desk import evidence
 from desk.db import DB, migrate
 from desk.jobs import run_one
 
 
 def main() -> None:
+    evidence._root()
     with DB.connect(
         host="127.0.0.1",
         hostaddr="127.0.0.1",

@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from psycopg import sql
@@ -652,6 +652,45 @@ def test_worker_posts_both_queued_approvals_once(db, recovery, tmp_path):
     }
 
 
+def test_worker_posts_buy_before_settlement_despite_reverse_job_ids(
+    db, recovery, tmp_path
+):
+    x = setup(db, tmp_path, "split_amendment")
+    buy = x.admit(
+        0,
+        row("capital", "deposit", 1, "30"),
+        row("lot", "buy", 2, "-30", "3", fee="0", price="10", settlement="2024-06-03"),
+        queue=True,
+    )
+    settlement = x.admit(
+        0, row("settle", "settlement", 3, "-30", execution_ref="lot"), queue=True
+    )
+    for batch, job_id in ((buy, UUID(int=2)), (settlement, UUID(int=1))):
+        db.execute(
+            "UPDATE job SET id=%s WHERE work_key=%s", (job_id, f"import:{batch.id}")
+        )
+
+    assert jobs.run_one(db, T)
+    assert jobs.run_one(db, T)
+    assert db.execute(
+        """SELECT j.work_key,j.status,j.attempts,j.last_error FROM job j
+        JOIN journal_batch b ON j.work_key='import:'||b.batch_id::text
+        ORDER BY b.revision"""
+    ).fetchall() == [
+        (f"import:{buy.id}", "succeeded", 1, None),
+        (f"import:{settlement.id}", "succeeded", 1, None),
+    ]
+
+
+def worker_db_env(db):
+    return {
+        "DESK_DB_PORT": str(db.info.port),
+        "DESK_DB_USER": db.info.user,
+        "DESK_DB_NAME": db.info.dbname,
+        "DESK_DB_PASSWORD": os.environ["DESK_TEST_PASSWORD"],
+    }
+
+
 def test_worker_cli_resumes_restored_queue(db, recovery, tmp_path, monkeypatch):
     from desk.backup import backup, restore_check
 
@@ -664,13 +703,7 @@ def test_worker_cli_resumes_restored_queue(db, recovery, tmp_path, monkeypatch):
     assert restore_check(recovery.path, restored).acknowledged == 0
     query = "SELECT status,attempts FROM job WHERE work_key LIKE 'import:%'"
     assert restored.execute(query).fetchone() == ("queued", 0)
-    env = {
-        "DESK_DB_PORT": str(restored.info.port),
-        "DESK_DB_USER": restored.info.user,
-        "DESK_DB_NAME": restored.info.dbname,
-        "DESK_DB_PASSWORD": os.environ["DESK_TEST_PASSWORD"],
-        "DESK_EVIDENCE_ROOT": str(recovery.destination),
-    }
+    env = worker_db_env(restored) | {"DESK_EVIDENCE_ROOT": str(recovery.destination)}
     with subprocess.Popen([sys.executable, "-m", "desk.worker"], env=env) as worker:
         try:
             deadline = monotonic() + 10
@@ -688,10 +721,10 @@ def test_worker_cli_resumes_restored_queue(db, recovery, tmp_path, monkeypatch):
                 worker.kill()
 
 
-def test_worker_cli_missing_configuration():
+def assert_worker_configuration_error(env):
     result = subprocess.run(
         [sys.executable, "-m", "desk.worker"],
-        env={},
+        env=env,
         capture_output=True,
         check=False,
         timeout=10,
@@ -701,6 +734,25 @@ def test_worker_cli_missing_configuration():
         result.stderr.strip()
         == b"Worker stopped; check local configuration and database"
     )
+
+
+def test_worker_cli_missing_configuration():
+    assert_worker_configuration_error({})
+
+
+@pytest.mark.parametrize("root", [None, str(Path(__file__).resolve().parent)])
+def test_worker_cli_rejects_bad_evidence_root_before_claim(
+    db, recovery, tmp_path, root
+):
+    x = setup(db, tmp_path, "duplicate_overlap")
+    x.admit(0, row("queued", "deposit", 1, "10"), queue=True)
+    env = worker_db_env(db)
+    if root is not None:
+        env["DESK_EVIDENCE_ROOT"] = root
+    assert_worker_configuration_error(env)
+    assert db.execute(
+        "SELECT status,attempts,last_error FROM job WHERE work_key LIKE 'import:%'"
+    ).fetchone() == ("queued", 0, None)
 
 
 def test_crash_after_domain_commit_and_failed_import(
