@@ -243,11 +243,18 @@ def _dashboard(db: DB, owner: ID | None, revision: int, request: Request):
     closing = snapshot.valuation
     queue = review.review(db, snapshot, now)
     failed = db.execute(
-        "SELECT count(DISTINCT preview_id) FROM row_decision WHERE status='error'"
+        """SELECT count(DISTINCT p.id) FROM import_preview p
+        JOIN row_decision d ON d.preview_id=p.id
+        WHERE p.owner_id=%s AND d.status='error'
+          AND NOT EXISTS (SELECT FROM import_preview newer
+              WHERE newer.capture_id=p.capture_id AND newer.revision>p.revision)""",
+        (owner,),
     ).fetchone()[0]
     return result | {
         "owner_id": owner,
-        "policy": policy,
+        "policy": policy.model_dump(exclude={"accounts": {"__all__": {"private_key"}}})
+        if policy
+        else None,
         "account_ids": all_ids,
         "cut": snapshot.cut,
         "known_at": snapshot.known_at,
@@ -314,6 +321,22 @@ def _history(db: DB, row_id: str | None):
         return row
 
 
+def _decimal_text(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def _model_json(model: BaseModel):
+    # FastAPI's default JSON-mode dump turns nested Decimals into strings before
+    # the custom encoder can format them. Keep the model's UTC timestamp spelling.
+    return jsonable_encoder(
+        model.model_dump(by_alias=True),
+        custom_encoder={
+            Decimal: _decimal_text,
+            datetime: lambda dt: dt.isoformat().replace("+00:00", "Z"),
+        },
+    )
+
+
 def register(app: FastAPI, db: DB) -> None:
     # Shared connection: the lock covers the entire request, not individual SQL
     # statements. A second tab cannot nest a savepoint in another request.
@@ -339,7 +362,13 @@ def register(app: FastAPI, db: DB) -> None:
                     else:
                         result = _dashboard(db, *owner, request)
                     return JSONResponse(
-                        jsonable_encoder(result, custom_encoder={Decimal: str})
+                        jsonable_encoder(
+                            result,
+                            custom_encoder={
+                                Decimal: _decimal_text,
+                                BaseModel: _model_json,
+                            },
+                        )
                     )
             except (ValueError, ArithmeticError, Error, OSError, RecursionError):
                 raise HTTPException(

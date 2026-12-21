@@ -353,6 +353,44 @@ def test_strict_private_boundary(app):
     )
 
 
+@pytest.mark.parametrize("route", ["review", "report"])
+def test_dashboard_omits_private_account_keys(app, route):
+    headers = login(app)
+    policy = draft()
+    assert call(app, "/api/onboard", policy, headers).status_code == 200
+    response = call(app, f"/api/{route}", headers=headers)
+    accounts = response.json()["policy"]["accounts"]
+    assert {a["id"] for a in accounts} == {a["id"] for a in policy["accounts"]}
+    assert "private_key" not in response.text
+    assert all(a["private_key"] not in response.text for a in policy["accounts"])
+
+
+def test_dashboard_preserves_fixed_decimal_strings(app):
+    headers = login(app)
+    policy = draft()
+    policy["mandate"]["monthly_target_aud"] = "0.00000010"
+    assert call(app, "/api/onboard", policy, headers).status_code == 200
+    dashboard = call(app, "/api/review", headers=headers).json()
+    assert dashboard["review"]["budget"]["target"] == "0.00000010"
+    assert dashboard["policy"]["mandate"]["monthly_target_aud"] == "0.00000010"
+
+
+def test_rejected_documents_count_only_latest_preview_per_capture(app):
+    headers = login(app)
+    policy = draft()
+    assert call(app, "/api/onboard", policy, headers).json()["revision"] == 1
+    source = upload(policy["owner_id"], policy["accounts"][0]["id"], 1, [])
+    source["canonical"] += "broken\nalso broken\n"
+    first = call(app, "/api/previews", source, headers).json()
+    assert call(app, "/api/review", headers=headers).json()["rejected_documents"] == 1
+    policy["expected_revision"] = 1
+    assert call(app, "/api/onboard", policy, headers).json()["revision"] == 2
+    source["expected_revision"] = 2
+    latest = call(app, "/api/previews", source, headers).json()
+    assert latest["capture_id"] == first["capture_id"] and latest["id"] != first["id"]
+    assert call(app, "/api/review", headers=headers).json()["rejected_documents"] == 1
+
+
 def test_preview_refresh_keeps_history_and_approval_consistent(app):
     headers = login(app)
     policy = draft()
