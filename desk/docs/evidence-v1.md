@@ -24,9 +24,12 @@ assert checked.content_id == manifest.content_id
 ```
 
 - Producer writes to an owner-only sibling, verifies it and publishes the whole
-  directory without replacing a destination. Directories use mode 0700 and
-  files 0600. Do not move the bundle through a shared directory, source control
-  or cloud sync. Preserve restrictive modes. Verify again before opening
+  directory without replacing a destination, then syncs the parent directory.
+  If that final sync fails, the export reports failure but the published bundle
+  may already exist. Verify it before retrying with a new destination.
+  Directories use mode 0700 and files 0600. Do not move the bundle through a
+  shared directory, source control or cloud sync. Preserve restrictive modes.
+  Verify again before opening
   `review.html` locally or printing it. Keep printed copies private too.
 - Default **index only**: `manifest.json`, `actuals.json`, `review.html`. No
   account numbers, free-text labels, raw plan IDs, local paths or provider
@@ -69,8 +72,9 @@ is deterministic. Never add two snapshots or count superseded versions twice.
   opening the next FY. Include a whole day ending at midnight, not a timed
   execution at that midnight. `prior_context` retains necessary earlier history;
   `origin_context` traces upstream parcels without counting the other account.
-  `annual_context` retains a later linked classification visible by the report
-  cut and revision. Classifications and basis adjustments are noncash. Follow
+  `annual_context` retains classifications visible by the report cut and revision
+  for payments in `fy` or `boundary_context`. A statement's issue date never
+  creates FY activity. Classifications and basis adjustments are noncash. Follow
   `linked_id` to the payment, acquisition, execution or reciprocal transfer.
   As in T9, only the exact `return_of_capital` label is recognised. Other
   component labels remain unclassified. References are opaque: use the original to
@@ -87,8 +91,11 @@ is deterministic. Never add two snapshots or count superseded versions twice.
   expense controls, **not additive measures**. DRP clearing is not spendable.
   `transaction_fx` explains an executed exchange. `reporting_fx` identifies a
   dated reporting observation by source ID, effective instant and evidence
-  digest, never a tax conversion. AUD is identity. `gross_aud` is null with a
-  reason for missing dated rates or no cash dimension. Never use today's rate.
+  digest, never a tax conversion. USD rows outside the scorecard, including
+  unverified accounts, use the same cut and revision, event visibility time
+  and account or report validity limit. A dated rate does not verify a balance.
+  AUD is identity. `gross_aud` is null with a reason for missing dated rates or
+  no cash dimension. Never use today's rate.
 - Follow `lineage` through acquisitions, splits, transfers and sales. Parcel
   IDs are logical event IDs. Remaining units or basis may be null; see the
   basis reason and `unresolved` pools, not a default FIFO assumption. Transit

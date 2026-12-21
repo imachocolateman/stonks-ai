@@ -34,6 +34,7 @@ from desk.journal import Book, Commodity, Event, reinvestments, replay, resolve_
 from desk.lots import Inventory, Lot, Sale, UnresolvedPool, inventory
 from desk.reconcile import Reason, State
 from desk.reports import Report
+from desk.valuation import _Observations, _policies
 
 SYDNEY = ZoneInfo("Australia/Sydney")
 Digest = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
@@ -430,7 +431,8 @@ def _select(
     groups = {
         e.logical_id: g
         for e in book.events
-        if (
+        if e.data.kind != "classification"
+        and (
             g := _group(
                 e.data.effective_date,
                 e.earliest,
@@ -453,16 +455,17 @@ def _select(
         for annual in payment.classifications:
             links[annual.logical_id] = payment.id
             if payment.id in groups:
-                groups.setdefault(annual.logical_id, "annual_context")
+                groups[annual.logical_id] = "annual_context"
     for t in book.transfer_links:
         links[t.outgoing_id] = t.incoming_id
         links[t.incoming_id] = t.outgoing_id
+    incoming = {t.incoming_id for t in book.transfer_links}
     origins = [
         e
         for e in history
         if e.data.kind in ("opening_units", "buy", "drp")
         or (e.data.kind == "award" and e.data.details.action == "delivery")
-        or (e.data.kind == "transfer" and e.data.quantity and e.data.quantity > 0)
+        or (e.logical_id in incoming and e.data.quantity is not None)
     ]
     for event in history:
         if event.data.kind == "basis_adjustment":
@@ -682,6 +685,42 @@ def _actual(
     )
 
 
+def _reporting_rates(
+    db: DB, report: Report, book: Book, events: list[Event]
+) -> dict[ID, Rate]:
+    if not report.mandate:
+        return {}
+    usd = {e.logical_id: e for e in events if e.data.currency == "USD"}
+    marks = {
+        item.event_id: item.observation.mark
+        for item in report.mandate.event_fx
+        if item.event_id in usd
+    }
+    # T9 pins only scorecard inputs. For the remaining actuals use the same
+    # knowledge cut and validity policy, even without a verified closing balance.
+    if missing := usd.keys() - marks.keys():
+        _, caps, _ = _policies(
+            db, report.owner_id, book, report.valuation.reconciliation
+        )
+        observations = _Observations(db, report.owner_id, report.cut, caps)
+        for event_id in missing:
+            event = usd[event_id]
+            account = event.account_id if event.account_id in caps else None
+            mark, _ = observations.fx("USD", account, event.visible_at)
+            if mark:
+                marks[event_id] = mark
+    return {
+        event_id: Rate(
+            aud_per_unit=m.aud_per_unit,
+            effective_at=m.effective_at.astimezone(UTC),
+            source_id=m.id,
+            digest=m.digest,
+            available=_available(db, m.digest),
+        )
+        for event_id, m in marks.items()
+    }
+
+
 def _build(
     db: DB, report: Report, fy: str, include: tuple[str, ...]
 ) -> tuple[Actuals, tuple[Account, ...], tuple[Gap, ...]]:
@@ -712,17 +751,7 @@ def _build(
             ),
         )
     )
-    rates = {}
-    for item in report.mandate.event_fx if report.mandate else ():
-        if item.event_id in groups:
-            m = item.observation.mark
-            rates[item.event_id] = Rate(
-                aud_per_unit=m.aud_per_unit,
-                effective_at=m.effective_at.astimezone(UTC),
-                source_id=m.id,
-                digest=m.digest,
-                available=_available(db, m.digest),
-            )
+    rates = _reporting_rates(db, report, book, events)
     flags = defaultdict(set)
     for g in (*close.gaps, *book.gaps):
         flags[g.logical_id].add(g.reason)
@@ -801,7 +830,9 @@ def _unique(items):
     return set(values)
 
 
-def _check_time(e: Actual, m: Manifest, start: date, end: date) -> None:
+def _check_time(
+    e: Actual, linked: Actual | None, m: Manifest, start: date, end: date
+) -> None:
     try:
         zone = ZoneInfo(e.zone)
     except ZoneInfoNotFoundError as exc:
@@ -825,16 +856,18 @@ def _check_time(e: Actual, m: Manifest, start: date, end: date) -> None:
         last = visible - timedelta.resolution
     if visible > m.as_of or (e.reporting_fx and e.reporting_fx.effective_at > visible):
         raise ValueError("actual or reporting rate after cut")
-    if e.account_id not in {s.id for s in m.ownership}:
+    if e.kind == "classification":
+        if not linked or linked.group not in ("fy", "boundary_context"):
+            raise ValueError("invalid scope for classified payment")
+        expected = "annual_context"
+    elif e.account_id not in {s.id for s in m.ownership}:
         expected = "origin_context"
     else:
         expected = _group(e.effective_date, first, last, start, end)
-        if expected is None:
-            expected = "prior_context" if e.effective_date < start else "annual_context"
-    if (
-        e.group != expected
-        or (expected == "annual_context" and e.kind != "classification")
-        or (expected == "boundary_context") != ("boundary_uncertain" in e.flags)
+        if expected is None and e.effective_date < start:
+            expected = "prior_context"
+    if e.group != expected or (expected == "boundary_context") != (
+        "boundary_uncertain" in e.flags
     ):
         raise ValueError("invalid scope")
 
@@ -925,6 +958,19 @@ def _check_event(
         or (row.instrument_id is None) != (row.multiplier is None)
     ):
         raise ValueError("invalid actual dimensions")
+    if (
+        (row.withheld is not None and not 0 <= row.withheld <= row.gross)
+        or (row.franking is not None and row.franking < 0)
+        or (row.fee is not None and row.fee < 0)
+        or (row.multiplier is not None and row.multiplier <= 0)
+        or (row.kind in ("buy", "drp") and not row.gross < 0 < row.quantity)
+        or (row.kind == "sell" and not row.quantity < 0 < row.gross)
+        or (row.kind in ("fee", "withdrawal", "fx") and row.gross >= 0)
+        or (row.kind == "deposit" and row.gross <= 0)
+        or (row.kind in ("award", "opening_units") and row.quantity <= 0)
+        or (row.kind == "award" and row.gross is not None and row.gross <= 0)
+    ):
+        raise ValueError("invalid movement amount")
     _check_compartments(row)
     linked = events.get(row.linked_id)
     required = {
@@ -1009,7 +1055,7 @@ def _check_event(
     if row.price is not None and (
         -row.quantity * row.price * row.multiplier != row.gross
         or row.price <= 0
-        or row.fee < 0
+        or row.fee is None
     ):
         raise ValueError("fill does not cross-foot")
     # Check the stored pairs, not just a net across unrelated commodities.
@@ -1026,7 +1072,13 @@ def _check_event(
     if row.transaction_fx:
         fx = row.transaction_fx
         principal = row.gross + (row.fee if fx.fee_included else 0)
-        if principal != -fx.rate * fx.received or row.currency == fx.received_currency:
+        if (
+            fx.rate <= 0
+            or fx.received <= 0
+            or (fx.spread is not None and fx.spread < 0)
+            or principal != -fx.rate * fx.received
+            or row.currency == fx.received_currency
+        ):
             raise ValueError("invalid conversion")
         expected.extend(
             [(row.currency, principal), (fx.received_currency, fx.received)]
@@ -1061,6 +1113,7 @@ def _check_event(
 
 def _check(m: Manifest, a: Actuals) -> None:
     start, end = _year(m.fy)
+    gaps = _unique(m.gaps)
     if (
         any(getattr(a, k) != getattr(m, k) for k in _Header.model_fields)
         or m.inventory_at != _closing(end, m.as_of)
@@ -1068,10 +1121,12 @@ def _check(m: Manifest, a: Actuals) -> None:
         or _unique(a.instruments)
         != {e.instrument_id for e in a.events if e.instrument_id}
         or _unique(s.id for s in a.sources) != {i for e in a.events for i in e.sources}
-        or not {g for e in a.events for g in e.flags} <= set(m.gaps)
-        or not {g for s in m.ownership for g in s.gaps} <= set(m.gaps)
-        or "coverage_unproven" not in m.gaps
-        or ("partial_year" in m.gaps) != (m.as_of.astimezone(SYDNEY).date() < end)
+        or not {g for e in a.events for g in e.flags} <= gaps
+        or not {g for s in m.ownership for g in s.gaps} <= gaps
+        or "coverage_unproven" not in gaps
+        or ("partial_year" in gaps) != (m.as_of.astimezone(SYDNEY).date() < end)
+        or ("residency_unknown" in gaps) != (m.residency == "unknown")
+        or ("no_fy_activity" in gaps) != (not any(e.group == "fy" for e in a.events))
         or a.controls != _controls(a.events)
     ):
         raise ValueError("inconsistent handoff")
@@ -1087,7 +1142,7 @@ def _check(m: Manifest, a: Actuals) -> None:
         raise ValueError("more than one active version")
     for e in a.events:
         _check_event(e, events, sources, m.revision)
-        _check_time(e, m, start, end)
+        _check_time(e, events.get(e.linked_id), m, start, end)
     lots = _unique(p.id for p in (*a.lots, *a.transit))
     _unique(p.id for p in a.sales)
     for p in (*a.lots, *a.transit, *a.sales):
@@ -1377,6 +1432,7 @@ def export_actuals(
                 os.fsync(directory)
                 _publish(parent, stage, destination.name)
                 published = True
+                os.fsync(parent)
                 return manifest
             finally:
                 try:

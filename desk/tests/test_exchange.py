@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import stat
 from datetime import UTC, date, datetime
 from hashlib import sha256
@@ -98,7 +99,7 @@ def ledger(db, tmp_path, monkeypatch):
             mandate=Mandate(
                 residency="unknown",
                 income_definition="unknown",
-                source_validity_days=None,
+                source_validity_days=3,
                 review_minutes=None,
                 monthly_target_aud=None,
                 monthly_ceiling_aud=None,
@@ -317,6 +318,46 @@ def test_revision_and_parcel_evidence(db, ledger, handoff_case):
     ]
     for p in ledger.path.iterdir():
         assert b"private " not in p.read_bytes() and b"<script>" not in p.read_bytes()
+
+
+def test_prior_amma_is_not_activity_in_issue_year(db, ledger, handoff_case):
+    from desk.exchange import export_actuals
+
+    for name, snapshot in (
+        ("old", handoff_case.old),
+        ("current", handoff_case.current),
+    ):
+        path = ledger.path.with_name(name)
+        manifest = export_actuals(db, snapshot, "2025-26", path)
+        events = read(path)["events"]
+        assert not {"classification", "distribution"} & {e["kind"] for e in events}
+        assert [e["kind"] for e in events if e["group"] == "fy"] == (
+            [] if name == "old" else ["deposit"]
+        )
+        assert ("no_fy_activity" in manifest.gaps) == (name == "old")
+
+
+def test_classification_scope_follows_payment_not_issue_date(db, ledger):
+    from desk.exchange import Actuals, _check, export_actuals
+
+    ledger.record(row("distribution", "dist", "2024-08-03", "10", withheld="2"))
+    ledger.record(
+        annual("first", "1") | {"effective_date": "2025-06-15"}, original=b"annual"
+    )
+    m = export_actuals(db, ledger.snapshot(), FY, ledger.path)
+    a = read(ledger.path)
+    payment, statement = a["events"]
+    assert statement["group"] == "annual_context"
+    statement["group"] = "fy"
+    with pytest.raises(ValueError, match="invalid scope"):
+        _check(m, Actuals.model_validate_json(canonical(a)))
+    statement["group"] = "annual_context"
+    statement["annual"]["start"] = "2024-06-01"
+    payment.update(group="prior_context", effective_date="2024-06-15")
+    a["controls"] = []
+    m = m.model_copy(update={"gaps": (*m.gaps, "no_fy_activity")})
+    with pytest.raises(ValueError, match="invalid scope"):
+        _check(m, Actuals.model_validate_json(canonical(a)))
 
 
 def test_partial_year_and_offline_review(db, ledger):
@@ -707,6 +748,23 @@ def test_close_excludes_next_midnight_and_keeps_date_only(db, ledger):
     assert [e["kind"] for e in a["events"]] == ["buy"]
 
 
+def test_publication_syncs_parent_after_rename(db, simple, monkeypatch):
+    from desk.exchange import export_actuals
+
+    dest = simple.path.with_name("durable")
+    fsync = os.fsync
+    synced = []
+
+    def observe(fd):
+        if os.path.samestat(os.fstat(fd), dest.parent.stat()):
+            synced.append(dest.is_dir())
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", observe)
+    export_actuals(db, simple.current, FY, dest)
+    assert synced == [True]
+
+
 def test_failed_publication_preserves_existing_directory(db, simple, monkeypatch):
     from desk import exchange
 
@@ -829,3 +887,164 @@ def test_unmatched_transfer_is_evidence_not_cash(db, ledger):
     assert "transfer_unmatched" in m.gaps
     assert a["events"][1]["gross"] == "-5"
     assert a["controls"][0]["settled"] == "15"
+
+
+def test_unmatched_receipt_is_not_a_basis_origin(db, ledger):
+    from desk.exchange import export_actuals
+
+    ledger.record(
+        row("buy", "lot", "2024-07-03", "-30", "3", fee="0", price="10"),
+        original=b"purchase",
+    )
+    ledger.record(
+        row(
+            "transfer",
+            "lot",
+            "2024-07-04",
+            quantity="1",
+            reference="unpaired",
+            counterparty_ref=str(ledger.b.id),
+        ),
+        row(
+            "basis_adjustment",
+            "adj",
+            "2024-07-05",
+            "3",
+            authority="fixture",
+            period=PERIOD,
+            allocation_ref="lot",
+        ),
+    )
+    m = export_actuals(db, ledger.snapshot(), FY, ledger.path)
+    a = read(ledger.path)
+    buy, receipt, adjustment = a["events"]
+    assert "transfer_unmatched" in m.gaps and receipt["linked_id"] is None
+    assert adjustment["linked_id"] == buy["logical_id"]
+    assert a["lots"][0]["basis_aud"] == "33"
+
+
+def test_partial_year_dated_fx_for_unverified_income_drp_and_delivery(db, ledger):
+    from desk.exchange import export_actuals
+    from desk.valuation import FX, record_marks
+
+    usd = {"currency": "USD", "instrument": "XNYS:SYN"}
+    batch = ledger.record(
+        row("distribution", "dist", "2024-07-03", "10", withheld="2", **usd),
+        row(
+            "drp",
+            "reinvest",
+            "2024-07-03",
+            "-8",
+            "2",
+            fee="0",
+            distribution_ref="dist",
+            direct=True,
+            **usd,
+        ),
+        row(
+            "award",
+            "delivery",
+            "2024-07-05",
+            "20",
+            "1",
+            plan="plan",
+            grant="grant",
+            tranche="tranche",
+            action="delivery",
+            restriction="restricted",
+            **usd,
+        ),
+        row("withdrawal", "out", "2024-07-08", "-1", currency="USD", instrument=None),
+    )
+
+    def fx(day, rate, published):
+        return FX(
+            digest=batch.original_digest,
+            locator="fixture",
+            source="fixture",
+            licence="fixture",
+            effective_at=datetime(2024, 7, day, tzinfo=UTC),
+            available_at=datetime(2024, 7, published, tzinfo=UTC),
+            valid_until=datetime(2024, 8, 1, tzinfo=UTC),
+            currency="USD",
+            aud_per_unit=rate,
+        )
+
+    first, second = fx(2, "1.51", 5), fx(4, "1.52", 6)
+    revision = record_marks(
+        db,
+        ledger.owner,
+        db.execute("SELECT revision FROM owner").fetchone()[0],
+        (first, second, fx(5, "8", 15)),
+    )
+    current = ledger.snapshot("2024-07-09T14:00:00Z")
+    assert not current.valuation.reconciliation.verified_accounts
+    assert not current.mandate.event_fx
+    record_marks(db, ledger.owner, revision, (fx(2, "9", 3),))
+    manifest = export_actuals(db, current, FY, ledger.path)
+    assert "partial_year" in manifest.gaps
+    rows = {e["kind"]: e for e in read(ledger.path)["events"]}
+    for kind, aud, mark in (
+        ("distribution", "15.10", first),
+        ("drp", "-12.08", first),
+        ("award", "30.40", second),
+    ):
+        item = rows[kind]
+        assert item["gross_aud"] == aud and item["aud_reason"] is None
+        assert item["reporting_fx"]["source_id"] == str(mark.id)
+        assert "dated_fx_missing" not in item["flags"]
+    assert rows["withdrawal"]["aud_reason"] == "dated_fx_missing"  # policy cap
+
+
+@pytest.mark.parametrize("damage", ["duplicate", "residency", "activity"])
+def test_offline_check_rejects_inconsistent_gaps(simple, damage):
+    from desk.exchange import Actuals, Manifest, _check
+
+    m = read(simple.path, "manifest.json")
+    if damage == "duplicate":
+        m["gaps"].append(m["gaps"][0])
+    elif damage == "residency":
+        m["gaps"].remove("residency_unknown")
+    else:
+        m["gaps"].append("no_fy_activity")
+    with pytest.raises(ValueError):
+        _check(
+            Manifest.model_validate_json(canonical(m)),
+            Actuals.model_validate_json(canonical(read(simple.path))),
+        )
+
+
+@pytest.mark.parametrize(
+    "damage", ["buy", "sell", "withdrawal", "fee", "negative", "excess"]
+)
+def test_offline_check_rejects_balanced_invalid_movements(db, ledger, damage):
+    from desk.exchange import Actuals, _check, _controls, export_actuals
+
+    ledger.record(
+        row("buy", "lot", "2024-07-03", "-30", "3", fee="0", price="10"),
+        row("deposit", "cash", "2024-07-04", "10", instrument=None),
+        row("dividend", "div", "2024-07-05", "10", withheld="2"),
+    )
+    m = export_actuals(db, ledger.snapshot(), FY, ledger.path)
+    a = read(ledger.path)
+    buy, cash, dividend = a["events"]
+    if damage == "buy":
+        buy.update(quantity="-3", gross="30", gross_aud="30")
+        for leg, amount in zip(buy["legs"], ("-3", "3", "30", "-30"), strict=True):
+            leg["delta"] = amount
+    elif damage == "sell":
+        buy["kind"] = "sell"
+    elif damage in ("withdrawal", "fee"):
+        cash["kind"] = damage
+        if damage == "fee":
+            cash["legs"][1]["compartment"] = "expense"
+    else:
+        withheld = -1 if damage == "negative" else 11
+        dividend["withheld"] = str(withheld)
+        dividend["legs"][2]["delta"] = str(-withheld)
+        dividend["legs"][3]["delta"] = str(withheld)
+    actuals = Actuals.model_validate_json(canonical(a))
+    # Recompute controls so neither a stale aggregate nor a stale review page
+    # can mask a verifier that accepts the invalid event itself.
+    with pytest.raises(ValueError):
+        _check(m, actuals.model_copy(update={"controls": _controls(actuals.events)}))
