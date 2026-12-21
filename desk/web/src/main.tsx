@@ -126,14 +126,16 @@ function App() {
         status === 403
           ? 'Locked. Check your code or restart the local desk.'
           : status === 409
-            ? 'Revision changed. Reload before continuing.'
+            ? 'Revision changed or review expired. Reload before continuing.'
             : status === 413
               ? 'Upload exceeds the 8 MiB request limit.'
               : status === 422
                 ? 'Check dates, references, evidence and field formats.'
-                : e instanceof SyntaxError
-                  ? 'Check the JSON format.'
-                  : 'Could not confirm the result. Reload before retrying.',
+                : status === 503
+                  ? 'Check private storage and the local database. Reload before retrying.'
+                  : e instanceof SyntaxError
+                    ? 'Check the JSON format.'
+                    : 'Could not confirm the result. Reload before retrying.',
       );
     } finally {
       setBusy(false);

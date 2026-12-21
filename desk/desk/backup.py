@@ -6,6 +6,7 @@ import stat
 import subprocess
 from datetime import UTC, datetime
 from hashlib import sha256
+from itertools import combinations
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -90,10 +91,10 @@ def _read(path: Path, limit: int) -> bytes:
 
 def _cipher(target: Path, root: Path) -> AESGCM:
     path = Path(os.environ["DESK_BACKUP_KEY_FILE"])
-    if (
-        path.resolve().is_relative_to(target.parent.resolve())
-        or path.resolve().is_relative_to(root)
-        or target.resolve().is_relative_to(root)
+    directories = (path.parent.resolve(), target.parent.resolve(), root)
+    if any(
+        a.is_relative_to(b) or b.is_relative_to(a)
+        for a, b in combinations(directories, 2)
     ):
         raise ValueError("separate recovery key, archive and evidence required")
     key = _read(path, 32)
@@ -393,7 +394,7 @@ def restore_check(target: Path, empty_db: DB) -> RestoreResult:
             if _blobs(db) != manifest.blobs or _policies(db) != manifest.policies:
                 raise ValueError("restore inventory mismatch")
             if db.execute("""SELECT 1 FROM blob WHERE unavailable_at IS NULL
-                    AND retain_until < CURRENT_DATE LIMIT 1""").fetchone():
+                    AND retain_until < (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date LIMIT 1""").fetchone():
                 raise ValueError("expired evidence in archive")
             for member, data in zip(manifest.blobs, files, strict=True):
                 with os.fdopen(

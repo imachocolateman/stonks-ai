@@ -53,7 +53,8 @@ def recovery(connect_db, tmp_path, monkeypatch):
                 destination = tmp_path / "restored"
                 vault = tmp_path / "vault"
                 vault.mkdir(mode=0o700)
-                key = tmp_path / "key"
+                key = tmp_path / "keys" / "key"
+                key.parent.mkdir(mode=0o700)
                 key.touch(mode=0o600)
                 key.write_bytes(os.urandom(32))
                 monkeypatch.setenv("DESK_BACKUP_KEY_FILE", str(key))
@@ -869,7 +870,10 @@ def test_backup_quiescence_and_native_version_guard(
 def test_isolated_destination_and_tombstones(db, connect_db, recovery, monkeypatch):
     from desk.backup import backup, restore_check
 
-    digest = evidence.store(db, b"tombstone", date(2020, 1, 1))
+    digest = evidence.store(db, b"tombstone", None)
+    db.execute(
+        "UPDATE blob SET retain_until=%s WHERE digest=%s", (date(2020, 1, 1), digest)
+    )
     assert evidence.expire(db) == 1
     db.execute("INSERT INTO job(work_key) VALUES('pending')")
     backup(db, recovery.path)
@@ -921,3 +925,35 @@ def test_recovery_uses_utc_for_evidence_and_preserves_session_zone(
     assert zones and set(zones) == {"UTC"}
     for target in (db, recovery.empty):
         assert target.execute("SHOW TIME ZONE").fetchone() == ("Pacific/Kiritimati",)
+
+
+@pytest.mark.parametrize(
+    "parent,child",
+    [
+        ("key", "archive"),
+        ("archive", "key"),
+        ("key", "evidence"),
+        ("evidence", "key"),
+        ("archive", "evidence"),
+        ("evidence", "archive"),
+    ],
+)
+def test_backup_rejects_nested_directories(db, recovery, monkeypatch, parent, child):
+    from desk.backup import backup
+
+    dirs = {
+        "key": recovery.key.parent,
+        "archive": recovery.path.parent,
+        "evidence": recovery.source,
+    }
+    recovery.source.mkdir(mode=0o700)
+    dirs[child] = dirs[parent] / child
+    dirs[child].mkdir(mode=0o700, parents=True)
+    if child == "key":
+        key = recovery.key.rename(dirs[child] / "key")
+        monkeypatch.setenv("DESK_BACKUP_KEY_FILE", str(key))
+    monkeypatch.setenv("DESK_EVIDENCE_ROOT", str(dirs["evidence"]))
+    target = dirs["archive"] / "snapshot"
+    with pytest.raises(ValueError, match="separate"):
+        backup(db, target)
+    assert not target.exists()

@@ -45,7 +45,7 @@ def _verify(path: Path, digest: str, size: int) -> None:
 
 def verify(db: DB, digest: str) -> None:
     row = db.execute(
-        "SELECT size_bytes FROM blob WHERE digest=%s AND unavailable_at IS NULL AND (retain_until IS NULL OR retain_until >= CURRENT_DATE)",
+        "SELECT size_bytes FROM blob WHERE digest=%s AND unavailable_at IS NULL AND (retain_until IS NULL OR retain_until >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date)",
         (digest,),
     ).fetchone()
     if not row:
@@ -53,13 +53,25 @@ def verify(db: DB, digest: str) -> None:
     _verify(_root() / digest, digest, row[0])
 
 
+def check_retention(db: DB, retain_until: date | None) -> None:
+    if (
+        retain_until is not None
+        and retain_until
+        < db.execute("SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date").fetchone()[
+            0
+        ]
+    ):
+        raise ValueError("expired evidence")
+
+
 def store(db: DB, data: bytes, retain_until: date | None) -> str:
     """Called under the owner's transaction lock; retain the shortest permission."""
+    check_retention(db, retain_until)
     digest = sha256(data).hexdigest()
     root = _root()
     target = root / digest
     existing = db.execute(
-        "SELECT unavailable_at, retain_until < CURRENT_DATE FROM blob WHERE digest=%s",
+        "SELECT unavailable_at, retain_until < (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date FROM blob WHERE digest=%s",
         (digest,),
     ).fetchone()
     if existing and (existing[0] or existing[1]):
@@ -90,7 +102,7 @@ def expire(db: DB) -> int:
     with db.transaction():
         db.execute("SELECT id FROM owner FOR UPDATE")
         expired = db.execute("""UPDATE blob SET unavailable_at=clock_timestamp()
-            WHERE retain_until < CURRENT_DATE AND unavailable_at IS NULL""").rowcount
+            WHERE retain_until < (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date AND unavailable_at IS NULL""").rowcount
     for (digest,) in db.execute(
         "SELECT digest FROM blob WHERE unavailable_at IS NOT NULL"
     ):

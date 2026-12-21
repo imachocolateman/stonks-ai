@@ -5,7 +5,7 @@ from time import monotonic
 from fastapi import FastAPI, Request, Response
 
 from desk.db import DB, migrate
-from desk.routes import register
+from desk.routes import register, validate_storage
 
 
 def _local_origin(request: Request) -> bool:
@@ -121,12 +121,19 @@ def create_app(db: DB) -> FastAPI:
     return app
 
 
-if __name__ == "__main__":
+def main() -> None:
     import os
     import socket
     from pathlib import Path
 
     import uvicorn
+
+    try:
+        validate_storage()
+    except OSError:
+        raise SystemExit(
+            "Check DESK_EVIDENCE_ROOT and DESK_EXPORT_ROOT before launch"
+        ) from None
 
     if (
         not Path(__file__)
@@ -162,3 +169,14 @@ if __name__ == "__main__":
                 log_level="critical",
             )
             uvicorn.Server(config).run(sockets=[listener])
+
+
+if __name__ == "__main__":
+    from psycopg import Error
+
+    try:
+        main()
+    except (Error, OSError, ValueError, KeyError):
+        raise SystemExit(
+            "Desk stopped; check terminal, local configuration and database"
+        ) from None

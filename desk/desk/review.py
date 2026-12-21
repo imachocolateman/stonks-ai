@@ -39,12 +39,15 @@ class Action(_Record):
     until: AwareDatetime | None = None
 
 
-class ReviewEntry(_Record):
+class ReviewDetails(_Record):
     digest: str = Field(pattern="^[0-9a-f]{64}$")
-    reviewed_at: AwareDatetime
     minutes: int = Field(ge=0, le=1440)
     statements: tuple[Statement, ...] = ()
     actions: tuple[Action, ...] = ()
+
+
+class ReviewEntry(ReviewDetails):
+    reviewed_at: AwareDatetime
 
     @model_validator(mode="after")
     def valid(self) -> Self:
@@ -86,8 +89,18 @@ class Review(_Record):
     all_clear: bool  # No pending review items, not a liquidity assertion.
 
 
+class StaleReview(ValueError):
+    """A submitted decision no longer describes the live queue item."""
+
+
 def save_review(
-    db: DB, owner_id: ID, expected_revision: int, entry: ReviewEntry
+    db: DB,
+    owner_id: ID,
+    expected_revision: int,
+    entry: ReviewEntry,
+    *,
+    now: datetime | None = None,
+    observed_at: datetime | None = None,
 ) -> int:
     """Pin the reviewed evidence and record elapsed minutes, actions and dates atomically."""
     entry = ReviewEntry.model_validate(entry)
@@ -105,19 +118,24 @@ def save_review(
             s.account_id not in snapshot.cut.scope for s in entry.statements
         ):
             raise ValueError("invalid review scope or instant")
-        alerts = (
-            {a.key: a for a in review(db, snapshot, entry.reviewed_at).items}
-            if entry.actions
-            else {}
-        )
+        alerts = {}
+        if entry.actions:
+            # Compare only submitted targets: unrelated items remain open.
+            live = now or entry.reviewed_at
+            alerts = {a.key: a for a in review(db, snapshot, live).items}
+            targets = {a.key for a in entry.actions}
+            if not targets <= alerts.keys():
+                raise StaleReview("unknown review exception")
+            for at in {entry.reviewed_at, observed_at} - {None, live}:
+                earlier = {a.key: a for a in review(db, snapshot, at).items}
+                if any(earlier.get(key) != alerts[key] for key in targets):
+                    raise StaleReview("review exception changed")
         revision = pin_review(db, owner_id, expected_revision, entry.digest)
         db.execute(
             "INSERT INTO review_session(owner_id,revision,reviewed_at,minutes) VALUES (%s,%s,%s,%s)",
             (owner_id, revision, entry.reviewed_at, entry.minutes),
         )
         for action in entry.actions:
-            if action.key not in alerts:
-                raise ValueError("unknown review exception")
             db.execute(
                 """INSERT INTO review_action(owner_id,revision,alert_key,action,deferred_until,alert)
                  VALUES (%s,%s,%s,%s,%s,%s)""",

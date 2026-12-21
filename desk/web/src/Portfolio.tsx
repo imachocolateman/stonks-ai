@@ -57,7 +57,7 @@ export type Financials = {
       units: string;
       aud: string;
       instrument: { security_class: string };
-      restriction: { status: string };
+      restriction: 'unknown' | 'restricted' | 'cleared';
     }[];
     cash: {
       account_id: string;
@@ -317,7 +317,7 @@ export function Portfolio({ data, run, refresh, write, trace }: Actions) {
                   ? 'Excluded'
                   : exclusions.length
                     ? 'Incomplete valuation'
-                    : 'Verified';
+                    : 'Reconciled';
               const policy = data.policy?.accounts.find((a) => a.id === id);
               return (
                 <article key={id}>
@@ -385,7 +385,7 @@ export function Portfolio({ data, run, refresh, write, trace }: Actions) {
             {v.positions.map((p, i) => (
               <Details
                 key={i}
-                name={`${account(data, p.account_id)} · ${p.instrument.security_class} · ${p.units} units · ${aud(p.aud)} · ${p.restriction.status}`}
+                name={`${account(data, p.account_id)} · ${p.instrument.security_class} · ${p.units} units · ${aud(p.aud)} · ${title(p.restriction)}`}
                 record={p}
               />
             ))}

@@ -638,11 +638,7 @@ def preview(db: DB, file: Path, scope: ImportScope) -> Preview:
         if not owner:
             raise ValueError("unknown owner or account")
         revision = owner[0]
-        if (
-            scope.retain_until
-            and scope.retain_until < db.execute("SELECT CURRENT_DATE").fetchone()[0]
-        ):
-            raise ValueError("expired evidence")
+        evidence.check_retention(db, scope.retain_until)
         body = file.read_bytes()
         original_bytes = scope.original.read_bytes() if scope.original else None
         if original_bytes is not None and (

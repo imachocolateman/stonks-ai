@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 test('private owner review', async ({ page }, info) => {
   const server = spawn('uv', ['run', 'python', '-m', 'tests.test_workflow'], {
@@ -72,6 +72,19 @@ test('private owner review', async ({ page }, info) => {
         .selectOption('verified_sole');
       await group.getByLabel('Coverage from').fill('2023-12-01');
     }
+    const instrument_id = randomUUID();
+    const effective = { start: '2023-12-01', end: null };
+    await page.getByText('Instrument identities & restrictions').click();
+    await label('Instruments · JSON').fill(JSON.stringify([{
+      id: instrument_id, issuer_id: randomUUID(), security_class: 'ordinary', kind: 'equity',
+      quote_currency: 'AUD', quote_unit: 'share', multiplier: '1',
+    }]));
+    await label('Aliases · JSON').fill(JSON.stringify([{
+      id: randomUUID(), instrument_id, namespace: 'ticker', venue: 'XASX', value: 'SYN', effective,
+    }]));
+    await label('Restrictions · JSON').fill(JSON.stringify([{
+      instrument_id, status: 'restricted', effective, evidence_id: randomUUID(),
+    }]));
     await click('Save scope');
     await expect(page.getByText('Failed import', { exact: true }).first()).toBeVisible();
     await click('Import');
@@ -97,12 +110,15 @@ test('private owner review', async ({ page }, info) => {
       const csv = [
         'account_ref,source_ref,locator,kind,external_id,effective_date,settlement_date,instrument_ref,quantity,currency,gross,fee,group_ref,details_json',
       ];
-      entries.forEach(([kind, date, amount], i) => {
+      entries.forEach(([kind, date, amount, security], i) => {
         const cut = new Date(Date.parse(date) + 86400000).toISOString();
         const details =
-          kind === 'control' ? { dimension: 'cash', basis: 'trade_date', precision: 2, cut } : {};
+          kind === 'control'
+            ? { dimension: security ? 'units' : 'cash', basis: 'trade_date', precision: 2, cut }
+            : {};
+        const fields = security ? `${security},${amount},,` : `,,AUD,${amount}`;
         csv.push(
-          `${id},${ref},page:1/item:${i + 1},${kind},${randomUUID()},${date},,,,AUD,${amount},,g${i},"${JSON.stringify(details).replaceAll('"', '""')}"`,
+          `${id},${ref},page:1/item:${i + 1},${kind},${randomUUID()},${date},,${fields},,g${i},"${JSON.stringify(details).replaceAll('"', '""')}"`,
         );
       });
       if (account === 'Second' && entries[0]?.[0] === 'opening_cash') {
@@ -161,7 +177,7 @@ test('private owner review', async ({ page }, info) => {
     await label('As of (UTC)').fill('2025-01-01T00:00');
     await click('Rebuild report');
     await expect(page.getByText('Second · Excluded')).toBeVisible();
-    await expect(page.getByText('First · Verified')).toBeVisible();
+    await expect(page.getByText('First · Reconciled')).toBeVisible();
     await expect(page.getByText(/stale source/i).first()).toBeVisible();
     await expect(page.getByText(/all clear/i)).toHaveCount(0);
     await expect(page.getByText(/Cash AUD · Trade date · Δ -10/)).toBeVisible();
@@ -177,6 +193,33 @@ test('private owner review', async ({ page }, info) => {
     await expect(page.getByText('Flow-adjusted change · AUD 0', { exact: true })).toBeVisible();
     await label('Include Second').check();
     await click('Rebuild report');
+    await click('Import');
+    await rows('First', [['opening_units', '2023-12-31', '2', 'XASX:SYN']]);
+    await rows('First', [['control', '2024-12-31', '2', 'XASX:SYN']]);
+    const evidence = Buffer.from('Synthetic price');
+    await page.getByText('Record reviewed market observations').click();
+    await label('Observations · JSON').fill(JSON.stringify([{
+      kind: 'price', instrument_id, unadjusted: true, price: '12', quote_unit: 'share', currency: 'AUD',
+      source: 'Synthetic', locator: 'line:1', licence: 'fixture',
+      digest: createHash('sha256').update(evidence).digest('hex'),
+      effective_at: '2024-12-31T00:00:00Z', available_at: '2024-12-31T00:00:00Z',
+      valid_until: '2025-01-02T00:00:00Z',
+    }]));
+    await label('Market evidence').setInputFiles({
+      name: 'price.txt', mimeType: 'text/plain', buffer: evidence,
+    });
+    await label('Checked sources and validity').check();
+    await click('Record observations');
+    await click('Portfolio');
+    await expect(page.locator('summary').filter({ hasText: '2 units · AUD 24' })).toContainText(
+      'Restricted',
+    );
+    await expect(page.getByText('First · Reconciled')).toBeVisible();
+    const first = page.locator('article').filter({ hasText: 'First · Reconciled' });
+    await expect(first).toContainText('History: incomplete · Basis: incomplete');
+    await expect(page.locator('body')).not.toContainText('undefined');
+    await fits();
+    await click('Latest');
     await click('Review');
     await page.getByText('Record a charge').click();
     await label('Provider').fill('Synthetic');
@@ -190,6 +233,13 @@ test('private owner review', async ({ page }, info) => {
     await click('Verify and export');
     await expect(page.getByText('Bundle verified')).toBeVisible();
     await inspect('review');
+    await page.clock.setFixedTime(new Date('2000-01-01T00:00:00Z'));
+    const failed = page.locator('article').filter({
+      has: page.getByRole('heading', { name: 'Failed import' }),
+    });
+    await failed.getByLabel('Decision on save').selectOption('defer');
+    await failed.getByLabel('Defer until (UTC)').fill('2099-01-01T00:00');
+    await fits();
     await label('Minutes spent').fill('12');
     const other = await page.context().newPage();
     await other.route('**/*', (route) => {
@@ -204,6 +254,7 @@ test('private owner review', async ({ page }, info) => {
     await other.getByLabel('Minutes spent').fill('1');
     await click('Save review');
     await expect(page.getByText('Last review · 12 min')).toBeVisible();
+    await expect(failed).toContainText('Defer 2099-01-01');
     await other.getByRole('button', { name: 'Save review' }).click();
     await expect(other.getByRole('alert')).toContainText('Revision changed');
     await expect(other.getByRole('alert')).toBeFocused();

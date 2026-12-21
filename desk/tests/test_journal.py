@@ -796,3 +796,71 @@ def test_concurrent_retries_have_one_revision_and_immutable_checkpoint(
     for table in ("job", "posting", "event", "journal_batch"):
         with pytest.raises(CheckViolation, match="immutable"), db.transaction():
             db.execute(f"DELETE FROM {table}")
+
+
+@pytest.mark.parametrize("case", ["queued", "expired"])
+def test_worker_requires_exact_receipt_for_replaced_opening(db, journal, case):
+    from desk import jobs
+    from desk.journal import post, replace_opening, replay
+
+    seed = journal.admit(
+        {
+            "kind": "opening_cash",
+            "currency": "AUD",
+            "gross": "151",
+            "effective_date": "2024-06-21",
+        }
+    )
+    first = post(db, seed, seed.revision)
+    (opening,) = replay(db, journal.cut(first)).events
+    batch = journal.admit(DEPOSIT)
+    revision = replace_opening(db, batch, opening.id, "reviewed", batch.revision)
+    before = replay(db, journal.cut(revision))
+    now = datetime.now(UTC)
+    key = f"import:{batch.id}"
+    db.execute("INSERT INTO job(work_key) VALUES (%s)", (key,))
+    if case == "expired":
+        db.execute(
+            """UPDATE job SET status='running',attempts=1,lease_until=%s,
+        completed_at=%s,checkpoint=jsonb_build_object('revision',%s::int) WHERE work_key=%s""",
+            (now, now - jobs.LEASE, revision, key),
+        )
+    assert jobs.run_one(db, now)
+    assert db.execute(
+        "SELECT status,checkpoint,completed_at IS NOT NULL FROM job WHERE work_key=%s",
+        (key,),
+    ).fetchone() == ("succeeded", {"revision": revision}, True)
+    assert not jobs.run_one(db, now + jobs.LEASE)
+    assert db.execute("SELECT revision FROM owner").fetchone() == (revision,)
+    assert replay(db, journal.cut(revision)).digest == before.digest
+
+
+@pytest.mark.parametrize("mismatched", [False, True])
+def test_worker_cannot_ack_batch_without_matching_journal_receipt(
+    db, journal, mismatched
+):
+    from desk import jobs
+    from desk.scope import next_revision
+
+    batch = journal.admit(DEPOSIT)
+    # Simulate a damaged restore: batch marker but no matching durable receipt.
+    with next_revision(db, batch.owner_id, batch.revision) as revision:
+        db.execute(
+            "INSERT INTO journal_batch(batch_id,owner_id,revision) VALUES (%s,%s,%s)",
+            (batch.id, batch.owner_id, revision),
+        )
+        if mismatched:
+            db.execute(
+                """INSERT INTO job(work_key,status,checkpoint,completed_at)
+            VALUES (%s,'succeeded','{"revision":0}',clock_timestamp())""",
+                (f"journal:{batch.id}",),
+            )
+    key = f"import:{batch.id}"
+    db.execute("INSERT INTO job(work_key) VALUES (%s)", (key,))
+    now = datetime.now(UTC)
+    for i in range(jobs.MAX_ATTEMPTS):
+        assert jobs.run_one(db, now + i * jobs.LEASE)
+    assert db.execute(
+        "SELECT status,checkpoint,completed_at FROM job WHERE work_key=%s", (key,)
+    ).fetchone() == ("failed", None, None)
+    assert not db.execute("SELECT * FROM event").fetchall()

@@ -1367,9 +1367,13 @@ def _publish(parent: int, stage: str, name: str) -> None:
     elif sys.platform == "linux" and hasattr(libc, "renameat2"):
         rename, flag = libc.renameat2, 1  # RENAME_NOREPLACE
     else:
-        raise ValueError("exclusive rename unavailable")
+        raise OSError("exclusive rename unavailable")
     if rename(parent, os.fsencode(stage), parent, os.fsencode(name), flag) != 0:
         raise OSError(ctypes.get_errno(), "exclusive publication failed")
+
+
+class PublicationError(ValueError):
+    """Local storage failed while publishing a bundle."""
 
 
 def export_actuals(
@@ -1443,4 +1447,4 @@ def export_actuals(
                 finally:
                     os.close(directory)
     except OSError as exc:
-        raise ValueError("cannot publish private bundle") from exc
+        raise PublicationError("cannot publish private bundle") from exc

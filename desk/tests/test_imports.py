@@ -658,3 +658,66 @@ def test_original_must_contain_evidence(db, tmp_path, scope):
     with pytest.raises(ValueError, match="original"):
         preview(db, export(tmp_path, scope, fill(locator="page:1/item:1")), scope)
     assert not db.execute("SELECT id FROM capture").fetchall()
+
+
+@pytest.mark.parametrize(
+    "operation", ["store", "verify", "preview", "approve", "expire"]
+)
+def test_retention_is_utc_even_on_direct_calls(db, tmp_path, scope, root, operation):
+    with db.transaction():
+        utc = db.execute("SELECT now() AT TIME ZONE 'UTC'").fetchone()[0]
+        path = export(tmp_path, scope, fill())
+        if operation == "approve":
+            p = preview(db, path, scope)
+        if utc.hour < 10:
+            db.execute("SET LOCAL TIME ZONE 'Pacific/Pago_Pago'")
+        else:
+            db.execute("SET LOCAL TIME ZONE 'Pacific/Kiritimati'")
+        local = db.execute("SELECT CURRENT_DATE").fetchone()[0]
+        assert local != utc.date()
+        deadline = min(local, utc.date())
+        expired = deadline < utc.date()
+        if operation == "approve":
+            db.execute("UPDATE blob SET retain_until=%s", (deadline,))
+        elif operation != "preview":
+            digest = evidence.store(db, path.read_bytes(), None)
+            db.execute("UPDATE blob SET retain_until=%s", (deadline,))
+        if operation == "expire":
+            assert evidence.expire(db) == int(expired)
+            assert (root / digest).exists() != expired
+            return
+
+        def invoke():
+            if operation == "store":
+                return evidence.store(db, path.read_bytes(), None)
+            if operation == "verify":
+                return evidence.verify(db, digest)
+            if operation == "preview":
+                return preview(
+                    db, path, scope.model_copy(update={"retain_until": deadline})
+                )
+            return approve(db, p.id, p.revision)
+
+        if expired:
+            with pytest.raises(ValueError, match="unavailable|expired"):
+                invoke()
+        else:
+            invoke()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_expired_store_preserves_bytes_and_metadata(db, root, existing):
+    data = b"synthetic expired store"
+    today, yesterday = db.execute(
+        "SELECT d, d - 1 FROM (SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date AS d) dates"
+    ).fetchone()
+    if existing:
+        digest = evidence.store(db, data, today)
+    with pytest.raises(ValueError, match="expired"):
+        evidence.store(db, data, yesterday)
+    assert db.execute("SELECT digest, retain_until FROM blob").fetchall() == (
+        [(digest, today)] if existing else []
+    )
+    assert {p.name: p.read_bytes() for p in root.glob("*")} == (
+        {digest: data} if existing else {}
+    )

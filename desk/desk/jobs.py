@@ -28,7 +28,7 @@ def _check_import_proof(db: DB, job_id: ID) -> None:
         """SELECT 1 FROM job j WHERE j.id=%s AND j.work_key LIKE 'import:%%'
         AND NOT EXISTS (SELECT 1 FROM journal_batch b JOIN job receipt
             ON receipt.work_key='journal:'||b.batch_id::text
-            WHERE j.work_key='import:'||b.batch_id::text AND b.replaced_opening_id IS NULL
+            WHERE j.work_key='import:'||b.batch_id::text
             AND receipt.status='succeeded' AND receipt.checkpoint=j.checkpoint
             AND j.checkpoint=jsonb_build_object('revision',b.revision))""",
         (job_id,),
@@ -133,12 +133,21 @@ def _post_import(db: DB, claim: Claim, now: datetime, started: float) -> None:
         if not stored or key != f"import:{batch_id}":
             raise ValueError("unknown approval")
         preview_id, preview_revision, current_revision = stored
-        batch = approve(db, preview_id, preview_revision)
-        revision = post(db, batch, current_revision)
+        # An explicit opening replacement is already terminal. Never retry it as
+        # a normal post; both operations require the same durable journal proof.
+        prior = db.execute(
+            "SELECT revision FROM journal_batch WHERE batch_id=%s", (batch_id,)
+        ).fetchone()
+        if prior:
+            revision = prior[0]
+        else:
+            batch = approve(db, preview_id, preview_revision)
+            revision = post(db, batch, current_revision)
         db.execute(
             "UPDATE job SET checkpoint=%s WHERE id=%s",
             (Jsonb({"revision": revision}), claim.id),
         )
+        _check_import_proof(db, claim.id)
         _mark_completed(db, claim, now + timedelta(seconds=monotonic() - started))
 
 

@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import re
+import stat
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -16,7 +17,7 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
-from psycopg import Error
+from psycopg import DataError, Error, IntegrityError
 from psycopg.rows import dict_row
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
@@ -37,6 +38,23 @@ from desk.exposure import ShockSet, expose
 from desk.performance import BenchmarkTerms, Stream
 
 DIST = Path(__file__).resolve().parents[1] / "web" / "dist"
+UNAVAILABLE = "Check private storage and the local database; reload before retrying"
+
+
+def validate_storage() -> None:
+    """Both private roots must already exist, including after a restart."""
+    evidence_root = Path(os.environ.get("DESK_EVIDENCE_ROOT", ""))
+    export_root = Path(os.environ.get("DESK_EXPORT_ROOT", ""))
+    try:
+        for path in (evidence_root, export_root):
+            with exchange._private(path) as directory:
+                if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
+                    raise ValueError("expected mode 0700")
+        a, b = evidence_root.resolve(), export_root.resolve()
+        if a.is_relative_to(b) or b.is_relative_to(a):
+            raise ValueError("separate directories required")
+    except ValueError as exc:
+        raise OSError("invalid private storage") from exc
 
 
 class _Write(BaseModel):
@@ -64,8 +82,13 @@ class _Spend(_Write):
     spend: budget.Spend
 
 
+class _ReviewInput(review.ReviewDetails):
+    reviewed_at: AwareDatetime | None = None
+
+
 class _Review(_Write):
-    entry: review.ReviewEntry
+    entry: _ReviewInput
+    observed_at: AwareDatetime | None = None
 
 
 class _Interval(_Write):
@@ -200,15 +223,29 @@ def _write(db: DB, owner: ID | None, revision: int, data):
             )
     elif isinstance(data, _Review):
         _current_report(db, revision, data.entry.digest)
-        if data.entry.reviewed_at > datetime.now(UTC):
+        now = datetime.now(UTC)
+        if any(at and at > now for at in (data.entry.reviewed_at, data.observed_at)):
             raise ValueError("future review")
-        review.save_review(db, owner, revision, data.entry)
+        if any(
+            a.action == "defer" and a.until and a.until <= now
+            for a in data.entry.actions
+        ):
+            raise review.StaleReview("deferral expired")
+        entry = review.ReviewEntry.model_validate(
+            data.entry.model_dump() | {"reviewed_at": data.entry.reviewed_at or now}
+        )
+        review.save_review(
+            db, owner, revision, entry, now=now, observed_at=data.observed_at
+        )
     elif isinstance(data, _Export):
         snapshot = _current_report(db, revision, data.digest)
         bundle_id = uuid4().hex
-        target = Path(os.environ.get("DESK_EXPORT_ROOT", "")) / bundle_id
+        target = Path(os.environ["DESK_EXPORT_ROOT"]) / bundle_id
         exchange.export_actuals(db, snapshot, data.fy, target, data.include)
-        manifest = exchange.verify_bundle(target, owner, data.fy)
+        try:
+            manifest = exchange.verify_bundle(target, owner, data.fy)
+        except ValueError as exc:
+            raise OSError("cannot verify published bundle") from exc
         return {
             "bundle_id": bundle_id,
             "manifest": manifest.model_dump(mode="json", by_alias=True),
@@ -346,7 +383,9 @@ def register(app: FastAPI, db: DB) -> None:
         def handle(request: Request):
             try:
                 data = _payload(request, schema) if schema else None
+                validate_storage()
                 with lock, db.transaction():
+                    db.execute("SET LOCAL TIME ZONE 'UTC'")
                     if schema:
                         db.execute(
                             "SELECT pg_advisory_xact_lock(hashtext('desk.onboard'))"
@@ -370,10 +409,24 @@ def register(app: FastAPI, db: DB) -> None:
                             },
                         )
                     )
-            except (ValueError, ArithmeticError, Error, OSError, RecursionError):
+            except review.StaleReview:
+                raise HTTPException(
+                    409, "Review changed; refresh before continuing"
+                ) from None
+            except (OSError, exchange.PublicationError):
+                raise HTTPException(503, UNAVAILABLE) from None
+            except (
+                ValueError,
+                ArithmeticError,
+                DataError,
+                IntegrityError,
+                RecursionError,
+            ):
                 raise HTTPException(
                     422, "Check fields, evidence and dates; no changes committed"
                 ) from None
+            except Error:
+                raise HTTPException(503, UNAVAILABLE) from None
 
         return handle
 

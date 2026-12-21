@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Heading, Details, account, title, aud, count, instant, value, type Actions } from './main';
+import { Heading, Details, account, title, aud, count, instant, utc, value, type Actions } from './main';
 
 type Cost = {
   committed: string;
@@ -20,6 +20,7 @@ type Alert = {
   evidence_ids: string[];
 };
 export type Queue = {
+  now: string;
   items: Alert[];
   last_review: { minutes: number; reviewed_at: string } | null;
   fy_end: string;
@@ -41,6 +42,28 @@ type Bundle = {
   bundle_id: string;
   manifest: { content_id: string; coverage: string; gaps: unknown[] };
 };
+function Decision({ id }: { id: string }) {
+  const [decision, setDecision] = useState('');
+  return (
+    <>
+      <label>
+        Decision on save
+        <select form="session" name={id} value={decision} onChange={(e) => setDecision(e.target.value)}>
+          <option value="">No change</option>
+          <option value="dismiss">Acknowledge</option>
+          <option value="defer">Defer</option>
+        </select>
+      </label>
+      {decision === 'defer' && (
+        <label>
+          Defer until (UTC)
+          <input required form="session" type="datetime-local" name={`until-${id}`} />
+        </label>
+      )}
+    </>
+  );
+}
+
 export function Review({ data, run, refresh, write }: Actions) {
   const { review, cut } = data;
   const { last_review, budget, items } = review;
@@ -76,10 +99,7 @@ export function Review({ data, run, refresh, write }: Actions) {
                   </strong>
                 )}
                 <Details name="Evidence IDs & impact" record={item} />
-                <label className="check">
-                  <input form="session" type="checkbox" value={item.key} name="dismiss" />
-                  Acknowledge on save
-                </label>
+                <Decision id={item.key} />
               </article>
             ))}
           </section>
@@ -267,12 +287,17 @@ export function Review({ data, run, refresh, write }: Actions) {
                   const statements = cut.scope
                     .filter((id) => value(form, id))
                     .map((id) => ({ account_id: id, due_on: value(form, id) }));
-                  const actions = form.getAll('dismiss').map((key) => ({ key, action: 'dismiss' }));
+                  const actions = items.flatMap(({ key }) => {
+                    const action = value(form, key);
+                    if (!action) return [];
+                    const until = action === 'defer' ? utc(form, `until-${key}`) : null;
+                    return [{ key, action, until }];
+                  });
                   await write('reviews', {
+                    observed_at: review.now,
                     entry: {
                       digest: data.digest,
                       minutes: Number(value(form, 'minutes')),
-                      reviewed_at: new Date().toISOString(),
                       statements,
                       actions,
                     },

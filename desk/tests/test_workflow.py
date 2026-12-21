@@ -7,6 +7,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 from datetime import UTC, date, datetime, timedelta
@@ -33,6 +34,7 @@ PERIOD = {"start": "2023-12-01", "end": "2025-01-02"}
 
 def synthetic_app(db, root):
     (root / "exports").mkdir(mode=0o700)
+    (root / "evidence").mkdir(mode=0o700)
     db.execute("""INSERT INTO job (work_key,status,attempts,last_error)
         VALUES ('import:private-key','failed',3,'private-detail')""")
     return create_app(db)
@@ -437,7 +439,7 @@ def test_preview_refresh_keeps_history_and_approval_consistent(app):
     assert detail["versions"][0]["revision"] == 4
 
 
-def test_marks_and_costs_are_exact_and_revision_fenced(app):
+def test_marks_and_costs_are_exact_and_revision_fenced(app, db, tmp_path):
     headers = login(app)
     assert call(app, "/api/onboard", draft(), headers).status_code == 200
     raw = b"synthetic FX"
@@ -462,6 +464,14 @@ def test_marks_and_costs_are_exact_and_revision_fenced(app):
         call(app, "/api/marks", marks | {"original": "YWJj"}, headers).status_code
         == 422
     )
+    assert (
+        call(
+            app, "/api/marks", marks | {"retain_until": "2020-01-01"}, headers
+        ).status_code
+        == 422
+    )
+    assert not db.execute("SELECT * FROM blob").fetchall()
+    assert not (tmp_path / "evidence" / mark["digest"]).exists()
     assert call(app, "/api/marks", marks, headers).json()["revision"] == 2
     assert call(app, "/api/marks", marks, headers).status_code == 409
     spend = {
@@ -547,6 +557,293 @@ def browser_server():
                 server.run(sockets=[listener])
         finally:
             admin.execute(sql.SQL("DROP DATABASE {}").format(ident))
+
+
+def test_latest_export_and_server_timed_review(app, tmp_path):
+    headers = login(app)
+    policy = draft()
+    assert call(app, "/api/onboard", policy, headers).status_code == 200
+    latest = call(app, "/api/review", headers=headers).json()
+    report = {"expected_revision": latest["revision"], "digest": latest["digest"]}
+    export = report | {"fy": "2024-25"}
+    response = call(app, "/api/exports", export, headers)
+    assert response.status_code == 200
+    result = response.json()
+    manifest = verify_bundle(
+        tmp_path / "exports" / result["bundle_id"],
+        UUID(policy["owner_id"]),
+        export["fy"],
+    )
+    assert manifest.content_id == result["manifest"]["content_id"]
+    item = latest["review"]["items"][0]
+    until = datetime.now(UTC) + timedelta(days=1)
+    entry = {
+        "digest": latest["digest"],
+        "minutes": 7,
+        "actions": [
+            {"key": item["key"], "action": "defer", "until": until.isoformat()}
+        ],
+    }
+    save = {"expected_revision": latest["revision"], "entry": entry}
+    assert (
+        call(
+            app, "/api/reviews", save | {"entry": entry | {"digest": "0" * 64}}, headers
+        ).status_code
+        == 409
+    )
+    assert (
+        call(
+            app,
+            "/api/reviews",
+            save | {"entry": entry | {"reviewed_at": until.isoformat()}},
+            headers,
+        ).status_code
+        == 422
+    )
+    before = datetime.now(UTC)
+    assert call(app, "/api/reviews", save, headers).status_code == 200
+    after = datetime.now(UTC)
+    current = call(app, "/api/review", headers=headers).json()["review"]
+    assert (
+        before <= datetime.fromisoformat(current["last_review"]["reviewed_at"]) <= after
+    )
+    deferred = next(i for i in current["items"] if i["key"] == item["key"])
+    assert (
+        deferred["action"] == "defer"
+        and datetime.fromisoformat(deferred["until"]) == until
+    )
+    assert not current["all_clear"]
+    assert call(app, "/api/reviews", save, headers).status_code == 409
+    assert call(app, "/api/exports", export, headers).status_code == 409
+
+
+@pytest.mark.parametrize("change", ["disappeared", "expired", "unrelated"])
+def test_review_targets_checked_at_save_even_for_historical_entry(app, db, change):
+    headers = login(app)
+    assert call(app, "/api/onboard", draft(), headers).status_code == 200
+    report = call(app, "/api/review", headers=headers | {"X-Desk-As-Of": END}).json()
+    item = next(i for i in report["review"]["items"] if i["kind"] == "failed_import")
+    action = {"key": item["key"], "action": "dismiss"}
+    if change == "disappeared":
+        db.execute("DELETE FROM job WHERE status='failed'")
+    elif change == "expired":
+        action.update(action="defer", until="2025-01-02T00:00:00Z")
+    else:
+        db.execute("INSERT INTO job(work_key) VALUES ('unrelated')")
+    entry = {
+        "digest": report["digest"],
+        "minutes": 1,
+        "reviewed_at": END,
+        "actions": [action],
+    }
+    response = call(
+        app,
+        "/api/reviews",
+        {"expected_revision": report["revision"], "entry": entry},
+        headers,
+    )
+    if change == "unrelated":
+        assert response.status_code == 200
+        assert db.execute("SELECT reviewed_at FROM review_session").fetchone()[
+            0
+        ] == datetime.fromisoformat(END)
+        assert db.execute("SELECT count(*) FROM review_action").fetchone()[0] == 1
+    else:
+        assert response.status_code == 409
+        assert db.execute("SELECT revision FROM owner").fetchone() == (
+            report["revision"],
+        )
+        assert not db.execute("SELECT * FROM report_review").fetchall()
+
+
+def test_expired_previous_deferral_is_not_silently_overwritten(app, monkeypatch):
+    from desk import routes
+
+    headers = login(app)
+    assert call(app, "/api/onboard", draft(), headers).status_code == 200
+    latest = call(app, "/api/review", headers=headers).json()
+    key = latest["review"]["items"][0]["key"]
+    deadline = datetime.now(UTC) + timedelta(hours=1)
+    entry = {
+        "digest": latest["digest"],
+        "minutes": 1,
+        "actions": [{"key": key, "action": "defer", "until": deadline.isoformat()}],
+    }
+    assert (
+        call(
+            app,
+            "/api/reviews",
+            {"expected_revision": latest["revision"], "entry": entry},
+            headers,
+        ).status_code
+        == 200
+    )
+    seen = call(app, "/api/review", headers=headers).json()
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz):
+            return deadline.astimezone(tz)
+
+    monkeypatch.setattr(routes, "datetime", Later)
+    change = {
+        "expected_revision": seen["revision"],
+        "observed_at": seen["review"]["now"],
+        "entry": {
+            "digest": seen["digest"],
+            "minutes": 2,
+            "actions": [{"key": key, "action": "dismiss"}],
+        },
+    }
+    assert call(app, "/api/reviews", change, headers).status_code == 409
+
+
+def test_http_retention_and_atomic_approval(app, db, monkeypatch):
+    from desk import journal
+
+    headers = login(app)
+    policy = draft()
+    assert call(app, "/api/onboard", policy, headers).status_code == 200
+    utc = db.execute("SELECT now() AT TIME ZONE 'UTC'").fetchone()[0]
+    if utc.hour < 10:
+        db.execute("SET TIME ZONE 'Pacific/Pago_Pago'")
+    else:
+        db.execute("SET TIME ZONE 'Pacific/Kiritimati'")
+    local = db.execute("SELECT CURRENT_DATE").fetchone()[0]
+    assert local != utc.date()
+    data = upload(
+        policy["owner_id"],
+        policy["accounts"][0]["id"],
+        1,
+        [("deposit", "2024-01-06", "100")],
+    )
+    data["scope"]["retain_until"] = min(local, utc.date()).isoformat()
+    response = call(app, "/api/previews", data, headers)
+    if local < utc.date():
+        assert response.status_code == 422
+        data["scope"]["retain_until"] = utc.date().isoformat()
+        response = call(app, "/api/previews", data, headers)
+    assert response.status_code == 200
+    approval = {"expected_revision": 1, "preview_id": response.json()["id"]}
+
+    def fail(*args):
+        raise ValueError("synthetic post failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "post", fail)
+        assert call(app, "/api/approvals", approval, headers).status_code == 422
+    assert not db.execute("SELECT * FROM import_approval").fetchall()
+    assert db.execute("SELECT revision FROM owner").fetchone() == (1,)
+    assert call(app, "/api/approvals", approval, headers).json()["revision"] == 3
+    assert db.execute(
+        "SELECT count(*) FROM job WHERE work_key LIKE 'journal:%' AND status='succeeded'"
+    ).fetchone() == (1,)
+    assert db.execute(
+        "SELECT count(*) FROM job WHERE work_key LIKE 'import:%' AND status='queued'"
+    ).fetchone() == (0,)
+    row = call(app, "/api/history", headers=headers).json()[0]
+    assert call(app, "/api/evidence/" + row["id"], headers=headers).json()["available"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "unset-evidence",
+        "unset-export",
+        "missing",
+        "nested",
+        "alias",
+        "symlink",
+        "public",
+        "read-only",
+    ],
+)
+def test_launcher_rejects_invalid_storage_before_unlock(tmp_path, bad):
+    evidence = tmp_path / "private-evidence"
+    exports = tmp_path / "private-export"
+    evidence.mkdir(mode=0o700)
+    if bad == "nested":
+        exports = evidence / "exports"
+    if bad == "alias":
+        exports = evidence
+    elif bad == "symlink":
+        actual = tmp_path / "private"
+        actual.mkdir(mode=0o700)
+        (actual / "exports").mkdir(mode=0o700)
+        exports.symlink_to(actual, target_is_directory=True)
+        exports /= "exports"
+    elif bad != "missing":
+        exports.mkdir(mode=0o700)
+    if bad == "public":
+        evidence.chmod(0o755)
+    if bad == "read-only":
+        exports.chmod(0o500)
+    env = {"DESK_EVIDENCE_ROOT": str(evidence), "DESK_EXPORT_ROOT": str(exports)}
+    if bad.startswith("unset-"):
+        env.pop("DESK_" + bad.split("-")[1].upper() + "_ROOT")
+    run = subprocess.run(
+        [sys.executable, "-m", "desk.app"],
+        check=False,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert run.returncode and not run.stdout
+    assert (
+        run.stderr.strip()
+        == "Check DESK_EVIDENCE_ROOT and DESK_EXPORT_ROOT before launch"
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["database", "evidence", "export", "publication", "unsupported"]
+)
+def test_local_failures_do_not_look_like_invalid_fields_or_leak_paths(
+    app, db, tmp_path, monkeypatch, fault
+):
+    from desk import exchange
+
+    headers = login(app)
+    policy = draft()
+    assert call(app, "/api/onboard", policy, headers).status_code == 200
+    latest = call(app, "/api/review", headers=headers).json()
+    export = {
+        "expected_revision": latest["revision"],
+        "digest": latest["digest"],
+        "fy": "2024-25",
+    }
+    if fault == "database":
+        db.close()
+        result = call(app, "/api/review", headers=headers)
+    elif fault == "evidence":
+        (tmp_path / "evidence").chmod(0o755)
+        data = upload(
+            policy["owner_id"],
+            policy["accounts"][0]["id"],
+            1,
+            [("deposit", "2024-01-06", "10")],
+        )
+        result = call(app, "/api/previews", data, headers)
+    else:
+        if fault == "publication":
+
+            def fail(*args):
+                raise OSError("private-path")
+
+            monkeypatch.setattr(exchange, "_publish", fail)
+        elif fault == "unsupported":
+            monkeypatch.setattr(
+                exchange, "sys", SimpleNamespace(platform="unsupported")
+            )
+        else:
+            (tmp_path / "exports").chmod(0o755)
+        result = call(app, "/api/exports", export, headers)
+    assert result.status_code == 503
+    assert result.json() == {
+        "detail": "Check private storage and the local database; reload before retrying"
+    }
+    assert result.headers["cache-control"] == "no-store"
 
 
 if __name__ == "__main__":
