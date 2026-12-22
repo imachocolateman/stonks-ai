@@ -1,0 +1,37 @@
+{
+  "duplicate_overlap": {
+    "AUD": ["125"], "USD": [null], "units": [null], "nav": "125",
+    "coverage": "partial", "excluded": [], "basis": ["unavailable"], "lots": [],
+    "links": {"first": ["first", "first"], "second": ["second"]}
+  },
+  "partial_transfer": {
+    "AUD": ["60", "40"], "USD": [null, null], "units": [null, null], "nav": "100",
+    "coverage": "partial", "excluded": [], "basis": ["unavailable", "unavailable"], "lots": [],
+    "links": {"capital": ["capital"], "out": ["out"], "in": ["in"]}
+  },
+  "fx_settlement": {
+    "AUD": ["0"], "USD": ["19"], "units": ["2"], "nav": "148.5",
+    "coverage": "partial", "excluded": [], "basis": ["incomplete"], "lots": [["81", null, "aud_basis_unknown"]],
+    "links": {"capital": ["capital"], "convert": ["convert"], "fill": ["fill", "settle"], "settle": ["settle"]}
+  },
+  "distribution_drp": {
+    "AUD": ["0"], "USD": [null], "units": ["0.5"], "nav": "5",
+    "coverage": "partial", "excluded": [], "basis": ["verified"], "lots": [["8", "8", null]],
+    "links": {"payment": ["payment"], "drp": ["drp"]}
+  },
+  "split_amendment": {
+    "AUD": ["0"], "USD": [null], "units": ["6"], "nav": "60",
+    "coverage": "partial", "excluded": [], "basis": ["verified"], "lots": [["30", "33", null]],
+    "links": {"capital": ["capital"], "lot": ["lot", "settle"], "settle": ["settle"], "split": ["split"], "amended": ["amended", "original"]}
+  },
+  "restricted_transfer": {
+    "AUD": [null, null], "USD": [null, null], "units": ["6", "4"], "nav": "100",
+    "coverage": "partial", "excluded": [], "basis": ["incomplete", "incomplete"], "lots": [["48", null, "ess_basis_unknown"], ["72", null, "ess_basis_unknown"]],
+    "links": {"allocation": ["allocation"], "delivery": ["delivery"], "out": ["out"], "in": ["in"]}
+  },
+  "missing_history": {
+    "AUD": ["50"], "USD": [null], "units": ["2"], "nav": null,
+    "coverage": "unavailable", "excluded": ["reconciliation_excluded"], "basis": ["incomplete"], "lots": [[null, null, "opening_basis_unknown"]],
+    "links": {"seed": ["seed"], "cash": ["cash"]}
+  }
+}

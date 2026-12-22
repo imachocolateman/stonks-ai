@@ -1,0 +1,18 @@
+# Synthetic tests only. In the same shell as compose and pytest, first run:
+# export DESK_TEST_PASSWORD=$(openssl rand -hex 32)
+services:
+  postgres:
+    image: postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
+    environment:
+      POSTGRES_USER: desk_test
+      POSTGRES_DB: desk_test
+      POSTGRES_PASSWORD: ${DESK_TEST_PASSWORD:?Generate a temporary test password}
+    ports:
+      - "127.0.0.1:${DESK_TEST_PORT:-55471}:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "desk_test", "-d", "desk_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
